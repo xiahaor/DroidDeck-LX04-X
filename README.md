@@ -94,23 +94,36 @@ python -m venv .venv
 
 ## 界面预览
 
-<p align="center">
-  <img src="docs/preview-home.jpg" alt="DroidDeck 主仪表盘" width="760" />
-</p>
+### 主仪表盘与原生应用抽屉
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src="docs/preview-music-vinyl.jpg" alt="黑胶模式" /><br /><sub>黑胶模式</sub></td>
-    <td align="center" width="33%"><img src="docs/preview-music-lyrics.png" alt="全屏歌词" /><br /><sub>全屏歌词</sub></td>
-    <td align="center" width="33%"><img src="docs/preview-music-poster.jpg" alt="海报模式" /><br /><sub>海报模式</sub></td>
+    <td align="center" width="50%"><img src="docs/preview-home.png" alt="DroidDeck 主仪表盘" /><br /><sub><b>主仪表盘</b> · 媒体控制（含电脑/本机切换）、时钟、天气、监控与音量</sub></td>
+    <td align="center" width="50%"><img src="docs/preview-apps.png" alt="原生应用列表抽屉" /><br /><sub><b>应用抽屉</b> · 动态读取本地应用，支持米家等系统应用</sub></td>
   </tr>
 </table>
 
+### 电脑 / 本机双源全屏媒体
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/preview-music-vinyl.png" alt="黑胶模式" /><br /><sub><b>黑胶模式</b> · 电脑播放与同步歌词</sub></td>
+    <td align="center" width="33%"><img src="docs/preview-music-lyrics.png" alt="全屏歌词" /><br /><sub><b>全屏歌词</b> · 逐句大字滚动</sub></td>
+    <td align="center" width="33%"><img src="docs/preview-music-poster.png" alt="海报模式" /><br /><sub><b>海报模式</b> · 专辑弥散背景</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%" colspan="2"><img src="docs/preview-music-cinema.png" alt="影院视频模式" /><br /><sub><b>影院视频模式</b> · 快退/快进/静音/全屏</sub></td>
+    <td align="center" width="50%"><img src="docs/preview-music-local.png" alt="本机播放模式" /><br /><sub><b>本机播放模式</b> · 直连小爱本机音频控制</sub></td>
+  </tr>
+</table>
+
+### PC 端可视化控制台（DroidDeck Studio）
+
 <p align="center">
-  <img src="docs/studio-editor.jpg" alt="DroidDeck Studio 可视化排版" width="760" />
+  <img src="docs/studio-editor.jpg" alt="DroidDeck Studio 可视化排版" width="820" />
 </p>
 
-更多截图见 `docs/` 目录，详细移植与技术细节见 [`README-Linux.md`](README-Linux.md) 与 [`HANDOVER.md`](HANDOVER.md)。
+详细移植与技术细节见 [`README-Linux.md`](README-Linux.md) 与 [`HANDOVER.md`](HANDOVER.md)。
 
 ---
 
