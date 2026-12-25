@@ -285,6 +285,8 @@ class TestStaticAndScripts(unittest.TestCase):
         self.assertNotIn("gir1.2-appindicator3-0.1", txt)
         self.assertIn("gir1.2-ayatanaappindicator3-0.1", txt)
         self.assertIn("libappindicator", txt)
+        self.assertIn("uid=0", txt)
+        self.assertIn("ro.build.type", txt)
 
     def test_helper_protocol_rejects_bad_payloads(self) -> None:
         if not shutil.which("sh") or not shutil.which("cut"):

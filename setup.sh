@@ -363,6 +363,19 @@ if [ "$DO_DEVICE" -eq 1 ]; then
     warn "未检测到在线 ADB 设备（ADB 端口 $ADB_PORT），跳过设备部署"
   else
     echo "目标设备: $SERIAL (ADB 端口 $ADB_PORT)"
+    BUILD_TYPE="$(adb -s "$SERIAL" shell "getprop ro.build.type" 2>/dev/null | tr -d '\r\n')"
+    if ! adb -s "$SERIAL" shell id 2>/dev/null | grep -q "uid=0"; then
+      if [ "$BUILD_TYPE" = "userdebug" ] || [ "$BUILD_TYPE" = "eng" ]; then
+        warn "检测到 $BUILD_TYPE 固件但 adbd 当前非 root，尝试执行 adb root..."
+        adb -s "$SERIAL" root >/dev/null 2>&1 || true
+        sleep 1.2
+      fi
+    fi
+    if ! adb -s "$SERIAL" shell id 2>/dev/null | grep -q "uid=0"; then
+      miss "设备不是 root adbd（ro.build.type=${BUILD_TYPE:-unknown}）。DroidDeck-LX04-X 强制要求已刷入 userdebug 固件以运行 root helper（米家等系统应用代理、底部上划拦截、进程守护、离线熄屏与导航键）。"
+      exit 1
+    fi
+    ok "已验证 root adbd (ro.build.type=${BUILD_TYPE:-unknown})"
     WAS_HOME=0
     if adb -s "$SERIAL" shell "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME" 2>/dev/null | grep -q "com.lx04deck.app"; then
       WAS_HOME=1

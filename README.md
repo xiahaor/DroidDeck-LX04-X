@@ -10,7 +10,7 @@
 `DroidDeck-LX04-X` 面向 **小米小爱触屏音箱（LX04，4 英寸 `800×480` 横屏）**：PC 端提供 Python + aiohttp 服务与网页控制台（DroidDeck Studio），音箱端为 **约 116 KB 纯原生 Java APK**（零 WebView，内存优化后冷启动实测 `28.9 MB` PSS）。
 
 > [!IMPORTANT]
-> - 仅适用于**已完成刷机**（开启 ADB 调试、支持安装第三方 APK）的 LX04 设备。
+> - **强制前提**：设备必须已刷入 **`userdebug` 固件**（`adbd` 具备 root 权限，即 `uid=0`）。`droiddeck_helper.sh` 依赖 root 权限完成未导出系统应用启动（如米家）、`MicoLauncher` 底部上划拦截、进程守护及离线熄屏/导航键；`./setup.sh --with-device` 会在部署前强制校验。
 > - 本项目为独立第三方安卓 App，不修改系统固件；可随时正常退出或卸载。
 
 ---
