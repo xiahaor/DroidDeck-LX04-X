@@ -269,6 +269,8 @@ class TestStaticAndScripts(unittest.TestCase):
             py_compile.compile(str(py), doraise=True)
 
     def test_setup_and_helper_shell_syntax(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX shell syntax check runs on Linux/macOS (Windows bash.exe may be WSL stub)")
         if shutil.which("bash"):
             r = subprocess.run(["bash", "-n", str(ROOT / "setup.sh")], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
