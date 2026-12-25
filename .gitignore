@@ -32,3 +32,6 @@ icons/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local Android SDK / JDK toolchain (downloaded by build_apk.sh)
+.android-sdk/
