@@ -200,6 +200,7 @@ class DeckServer:
         self._last_fg_app: str = ""
         self._last_fg_title: str = ""
         self._last_click_seq: int = 0
+        self._last_click_app: str = ""
         self._in_auto_media: bool = False
         self._discovery_transport = None
 
@@ -1193,45 +1194,42 @@ class DeckServer:
                     matched_media = any(_app_matches(b, app_name) for b in media_apps)
 
                     # Every device view change (page switch and media overlay)
-                    # is driven only by a real mouse click on the PC. A window
-                    # merely becoming visible or active never changes the view.
+                    # is edge-triggered by clicking into a *different* app window.
+                    # Repeated clicks inside the same app leave manual page/overlay
+                    # changes made on the device untouched. Clicking the taskbar or
+                    # desktop (app_name cleared above) does not reset _last_click_app.
+                    if auto_enabled and self.clients and click_changed:
+                        app_key = app_name.strip().lower()
+                        if app_key != self._last_click_app:
+                            self._last_click_app = app_key
+                            # 1) Selected media apps -> fullscreen media overlay
+                            if matched_media:
+                                self._in_auto_media = True
+                                await self.broadcast(
+                                    {
+                                        "type": "client_action",
+                                        "value": "fullscreen_media",
+                                        "app": app_name,
+                                    }
+                                )
+                            elif self._in_auto_media:
+                                self._in_auto_media = False
+                                await self.broadcast(
+                                    {
+                                        "type": "client_action",
+                                        "value": "exit_fullscreen",
+                                    }
+                                )
 
-                    # Page switching: only a click inside an app that has a page
-                    # binding may change the device page. Clicking an unbound app,
-                    # the taskbar, the desktop or DroidDeck itself leaves the page
-                    # exactly where it is.
-                    # The media overlay keeps its own auto-exit when clicking away.
-                    if auto_enabled and self.clients and click_changed and (
-                        matched_id or matched_media or self._in_auto_media
-                    ):
-                        # 1) Selected media apps -> fullscreen media overlay
-                        if matched_media:
-                            self._in_auto_media = True
-                            await self.broadcast(
-                                {
-                                    "type": "client_action",
-                                    "value": "fullscreen_media",
-                                    "app": app_name,
-                                }
-                            )
-                        elif self._in_auto_media:
-                            self._in_auto_media = False
-                            await self.broadcast(
-                                {
-                                    "type": "client_action",
-                                    "value": "exit_fullscreen",
-                                }
-                            )
-
-                        # 2) Page binding: only the clicked bound app's page.
-                        if matched_id:
-                            await self.broadcast(
-                                {
-                                    "type": "switch_page",
-                                    "pageId": matched_id,
-                                    "app": app_name,
-                                }
-                            )
+                            # 2) Page binding: only the newly clicked bound app's page.
+                            if matched_id:
+                                await self.broadcast(
+                                    {
+                                        "type": "switch_page",
+                                        "pageId": matched_id,
+                                        "app": app_name,
+                                    }
+                                )
             except Exception:
                 pass
             await asyncio.sleep(0.45)

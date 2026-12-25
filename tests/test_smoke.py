@@ -187,6 +187,63 @@ class TestAuthMiddleware(unittest.TestCase):
         self.assertFalse(s._origin_allowed(self.make_req("GET", "/api/info", headers={"Host": "127.0.0.1:18191", "Origin": "http://127.0.0.1:9999"})))
         self.assertFalse(s._origin_allowed(self.make_req("GET", "/api/info", headers={"Host": "rebind.evil.com:18191", "Origin": "http://rebind.evil.com:18191"})))
 
+    def test_edge_triggered_auto_switch_skips_repeat_same_app_clicks(self) -> None:
+        import server as srv_mod
+
+        s = self.server
+        s.store.data["server"]["auto_switch_pages"] = True
+        s.store.data["server"]["media_auto_apps"] = ["folia"]
+        s.store.data["deck"]["pages"] = [
+            {"id": "p_home", "bind_apps": [], "buttons": []},
+            {"id": "p_folia", "bind_apps": ["folia"], "buttons": []},
+        ]
+        s.clients.add(object())
+        events = []
+
+        async def _capture(payload):
+            events.append(payload)
+
+        async def _step(seq, app, inside=True):
+            with mock.patch.object(srv_mod, "get_foreground_app", return_value=(app, "t")), \
+                 mock.patch.object(srv_mod, "get_click_seq", return_value=seq), \
+                 mock.patch.object(srv_mod, "is_click_inside_foreground_window", return_value=inside), \
+                 mock.patch.object(s, "broadcast", side_effect=_capture), \
+                 mock.patch.object(srv_mod.asyncio, "sleep", side_effect=asyncio.CancelledError):
+                # First sleep (0.12s) shouldn't abort click handling; only abort loop end sleep (0.45s)
+                async def _smart_sleep(dt):
+                    if dt >= 0.4:
+                        raise asyncio.CancelledError
+                with mock.patch.object(srv_mod.asyncio, "sleep", side_effect=_smart_sleep):
+                    try:
+                        await s._window_loop()
+                    except asyncio.CancelledError:
+                        pass
+
+        async def _run():
+            # 1) Click into bound app Folia -> enter fullscreen + switch page
+            await _step(1, "Folia")
+            self.assertEqual([e["type"] for e in events], ["client_action", "switch_page"])
+            self.assertEqual(events[0]["value"], "fullscreen_media")
+            self.assertEqual(events[1]["pageId"], "p_folia")
+            events.clear()
+            # 2) Repeat click inside Folia -> no re-switch / no re-fullscreen
+            await _step(2, "Folia")
+            self.assertEqual(events, [])
+            # 3) Click taskbar/desktop (outside window) -> no reset
+            await _step(3, "Folia", inside=False)
+            self.assertEqual(events, [])
+            await _step(4, "Folia")
+            self.assertEqual(events, [])
+            # 4) Click into unbound app Chromium -> exit auto fullscreen, record Chromium
+            await _step(5, "Chromium")
+            self.assertEqual([e["value"] for e in events], ["exit_fullscreen"])
+            events.clear()
+            # 5) Click back into Folia -> new edge triggers switch again
+            await _step(6, "Folia")
+            self.assertEqual([e["type"] for e in events], ["client_action", "switch_page"])
+
+        asyncio.run(_run())
+
     def test_middleware_statuses(self) -> None:
         from aiohttp import web
 
