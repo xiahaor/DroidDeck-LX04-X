@@ -1139,8 +1139,8 @@ public class MainActivity extends Activity {
 
         FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        pillLp.bottomMargin = dp(12);
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        pillLp.topMargin = dp(6);
         parent.addView(islandPill, pillLp);
     }
 
@@ -1149,7 +1149,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(clearFeedbackTask);
         islandPill.animate().cancel();
         islandPill.animate()
-                .translationY(dp(24))
+                .translationY(-dp(24))
                 .scaleX(0.55f)
                 .scaleY(0.72f)
                 .alpha(0f)
@@ -1212,7 +1212,7 @@ public class MainActivity extends Activity {
             islandPill.setAlpha(0f);
             islandPill.setScaleX(0.45f);
             islandPill.setScaleY(0.68f);
-            islandPill.setTranslationY(dp(28));
+            islandPill.setTranslationY(-dp(28));
             islandPill.animate()
                     .translationY(0f)
                     .scaleX(1f)
