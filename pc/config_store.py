@@ -1,6 +1,9 @@
 import json
 import os
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict
 
@@ -17,12 +20,18 @@ def get_resource_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+from platforms import backend
+
+_TASK_LABEL, _TASK_ACTION = backend.default_task_action()
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "schema_version": 2,
     "server": {
         "port": 18191,
+        "bind_host": "0.0.0.0",
         "discovery_port": 18192,
         "device_name": "我的电脑",
+        "lyric_offset": 0.55,
         "auto_switch_pages": True,
         "auto_wake_device": False,
         "media_auto_apps": [],
@@ -31,6 +40,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "notification_privacy": False,
         "notification_duration": 6,
         "notification_ignore_apps": "",
+        "kiosk_mode": False,
+        "trust_lan": True,
+        "require_token": True,
     },
     "agents": [],
     "scrcpy": {
@@ -178,10 +190,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                         "rowSpan": 1,
                         "colSpan": 1,
                         "type": "action",
-                        "label": "任务管理",
+                        "label": _TASK_LABEL,
                         "icon": "sliders",
                         "color": "#0EA5E9",
-                        "action": {"kind": "hotkey", "value": "ctrl+shift+esc"},
+                        "action": _TASK_ACTION,
                     },
                     {
                         "id": "t_prev",
@@ -332,7 +344,8 @@ class ConfigStore:
                 if isinstance(pages, list):
                     # Migrate standalone lyrics page back to overlay + server.media_auto_apps
                     kept = []
-                    migrated_media_apps = list(merged.get("server", {}).get("media_auto_apps") or [])
+                    raw_media_apps = merged.get("server", {}).get("media_auto_apps")
+                    migrated_media_apps = list(raw_media_apps) if isinstance(raw_media_apps, list) else []
                     for p in pages:
                         if p.get("mode") == "lyrics" or p.get("id") == "page_lyrics":
                             changed = True
@@ -385,22 +398,46 @@ class ConfigStore:
                     if changed:
                         self.save(merged)
                 return merged
-            except Exception:
-                pass
+            except Exception as exc:
+                # Preserve corrupt config instead of silently overwriting user data.
+                try:
+                    backup = self.path.with_suffix(f".corrupt.{int(time.time())}.json")
+                    os.replace(self.path, backup)
+                    print(f"[ConfigStore] 配置文件解析失败 ({exc})，已备份至 {backup}", file=sys.stderr)
+                except Exception:
+                    print(f"[ConfigStore] 配置文件解析失败 ({exc})", file=sys.stderr)
         data = json.loads(json.dumps(DEFAULT_CONFIG))
         self.save(data)
         return data
 
     def save(self, new_data: Dict[str, Any] | None = None) -> Dict[str, Any]:
-        if new_data is not None:
-            new_data["schema_version"] = 2
-            self.data = new_data
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
-        return self.data
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lock = lock
+        with lock:
+            if new_data is not None:
+                new_data["schema_version"] = 2
+                self.data = new_data
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=self.path.stem + ".", suffix=".tmp", dir=str(self.path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    os.chmod(tmp_name, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_name, self.path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            return self.data
 
     def find_button(self, button_id: str) -> Dict[str, Any] | None:
         for page in self.data.get("deck", {}).get("pages", []):
