@@ -1,5 +1,5 @@
-import shutil
-import subprocess
+from __future__ import annotations
+
 import threading
 import time
 from collections import deque
@@ -9,9 +9,9 @@ from typing import Any, Deque, Dict
 import psutil
 
 from actions import get_system_volume
+from platforms import backend
 
 CN_WEEKDAYS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
-CREATE_NO_WINDOW = 0x08000000
 
 
 def _fmt_speed(bytes_per_sec: float) -> str:
@@ -30,39 +30,16 @@ class SystemMonitor:
         self._cpu_hist: Deque[int] = deque([18] * 24, maxlen=24)
         self._mem_hist: Deque[int] = deque([40] * 24, maxlen=24)
         self._gpu_percent: float = 0.0
-        self._has_nvidia = bool(shutil.which("nvidia-smi"))
         threading.Thread(target=self._gpu_loop, daemon=True).start()
         self.latest: Dict[str, Any] = self.sample()
 
     def _gpu_loop(self) -> None:
         while True:
             try:
-                if self._has_nvidia:
-                    proc = subprocess.run(
-                        ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
-                        capture_output=True,
-                        text=True,
-                        timeout=3,
-                        creationflags=CREATE_NO_WINDOW,
-                    )
-                    line = (proc.stdout or "").strip().splitlines()[0].strip()
-                    self._gpu_percent = max(0.0, min(100.0, float(line)))
-                else:
-                    proc = subprocess.run(
-                        [
-                            "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                            "try { $s = (Get-Counter '\\GPU Engine(*engtype_3D)\\Utilization Percentage' -ErrorAction Stop).CounterSamples | Measure-Object CookedValue -Sum; [math]::Round($s.Sum, 1) } catch { 0 }",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        creationflags=CREATE_NO_WINDOW,
-                    )
-                    line = (proc.stdout or "").strip().splitlines()[-1].strip()
-                    self._gpu_percent = max(0.0, min(100.0, float(line)))
+                self._gpu_percent = float(backend.gpu_percent())
             except Exception:
                 pass
-            time.sleep(3.5)
+            time.sleep(1.5)
 
     def sample(self) -> Dict[str, Any]:
         now = time.monotonic()
@@ -78,7 +55,7 @@ class SystemMonitor:
         cpu = psutil.cpu_percent(interval=None)
         vm = psutil.virtual_memory()
         try:
-            disk = psutil.disk_usage("C:\\").percent
+            disk = psutil.disk_usage(backend.disk_root()).percent
         except Exception:
             disk = 0.0
 

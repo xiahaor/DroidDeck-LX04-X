@@ -17,6 +17,14 @@ if ((Test-Path "$legacyPortable\icons") -and -not (Test-Path "$distPortable\icon
 }
 
 Write-Host "[1/3] Building DroidDeck.exe (onedir single-process fast-start) with PyInstaller..."
+$extraData = @("--add-data", "$pcDir\static;static")
+$helperScript = "$rootDir\android\droiddeck_helper.sh"
+if (Test-Path $helperScript) {
+  $extraData += @("--add-data", "$helperScript;android")
+} else {
+  Write-Warning "android\droiddeck_helper.sh not found; packaged app will not include root helper."
+}
+
 Push-Location $pcDir
 try {
   & $pyinstaller `
@@ -25,7 +33,12 @@ try {
     --onedir `
     --noconsole `
     --name "DroidDeck" `
-    --add-data "$pcDir\static;static" `
+    @extraData `
+    --hidden-import "platforms.win32" `
+    --hidden-import "platforms.win_media_util" `
+    --hidden-import "comtypes" `
+    --hidden-import "pycaw.pycaw" `
+    --hidden-import "winreg" `
     --collect-all winrt `
     --distpath "$rootDir\dist" `
     --workpath "$pcDir\build" `
@@ -42,7 +55,12 @@ Remove-Item -Recurse -Force "$rootDir\dist\DroidDeck"
 
 Write-Host "[2/3] Bundling scrcpy & APK into portable folder..."
 New-Item -ItemType Directory -Force -Path "$distPortable\tools" | Out-Null
-Copy-Item -Recurse -Force "$pcDir\tools\scrcpy" "$distPortable\tools\scrcpy"
+$scrcpySrc = "$pcDir\tools\scrcpy"
+if (Test-Path $scrcpySrc) {
+  Copy-Item -Recurse -Force $scrcpySrc "$distPortable\tools\scrcpy"
+} else {
+  Write-Warning "pc\tools\scrcpy not found; skipping bundled scrcpy copy (users must install adb/scrcpy in PATH or tools\scrcpy)."
+}
 
 $apkPath = "$rootDir\dist\DroidDeck.apk"
 if (Test-Path $apkPath) {

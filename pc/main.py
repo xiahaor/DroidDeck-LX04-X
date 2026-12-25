@@ -1,28 +1,17 @@
+from __future__ import annotations
+
 import argparse
 import asyncio
-import ctypes
+import signal
 import sys
 import threading
 import webbrowser
 
-import pystray
 from PIL import Image, ImageDraw
 
 from config_store import ConfigStore
+from platforms import backend
 from server import DeckServer, get_local_ip
-
-ERROR_ALREADY_EXISTS = 183
-
-
-def acquire_single_instance_mutex(name: str = "DroidDeck_SingleInstance_Mutex"):
-    """Return mutex handle if this is the only instance, else None."""
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, False, name)
-    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
-        if handle:
-            kernel32.CloseHandle(handle)
-        return None
-    return handle
 
 
 def create_tray_image() -> Image.Image:
@@ -30,7 +19,6 @@ def create_tray_image() -> Image.Image:
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((4, 4, 60, 60), radius=14, fill=(30, 64, 175, 255))
-    # Draw 4x2 mini deck grid
     pad_x, pad_y = 12, 18
     cell_w, cell_h, gap = 8, 11, 3
     for r in range(2):
@@ -40,6 +28,19 @@ def create_tray_image() -> Image.Image:
             color = (56, 189, 248, 255) if r == 0 else (226, 232, 240, 255)
             draw.rounded_rectangle((x0, y0, x0 + cell_w, y0 + cell_h), radius=2, fill=color)
     return img
+
+
+def _run_without_tray(t, loop) -> None:
+    try:
+        while t.is_alive():
+            t.join(timeout=1.0)
+    except KeyboardInterrupt:
+        pass
+    try:
+        loop.call_soon_threadsafe(loop.stop)
+    except Exception:
+        pass
+    t.join(timeout=5)
 
 
 def main() -> None:
@@ -52,8 +53,8 @@ def main() -> None:
     port = int(store.data.get("server", {}).get("port", 18191))
     url = f"http://127.0.0.1:{port}"
 
-    mutex = acquire_single_instance_mutex()
-    if mutex is None:
+    instance_lock = backend.acquire_single_instance()
+    if instance_lock is None:
         if not args.no_browser:
             webbrowser.open(url)
         sys.exit(0)
@@ -63,6 +64,18 @@ def main() -> None:
     loop = asyncio.new_event_loop()
     runner_holder = {}
     ready_event = threading.Event()
+
+    def _on_signal(signum, frame):
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except Exception:
+            pass
+
+    try:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+    except Exception:
+        pass
 
     def run_server() -> None:
         asyncio.set_event_loop(loop)
@@ -79,24 +92,38 @@ def main() -> None:
             if runner is not None:
                 loop.run_until_complete(server.stop(runner))
             loop.close()
+            try:
+                backend.shutdown()
+            except Exception:
+                pass
 
     t = threading.Thread(target=run_server, daemon=True)
     t.start()
     ready_event.wait(timeout=10)
+    try:
+        backend.init()
+    except Exception:
+        pass
 
     print(f"[DroidDeck] Console: {url} | LAN: http://{get_local_ip()}:{port}", flush=True)
 
     if not args.no_browser:
         webbrowser.open(url)
 
-    if args.no_tray:
-        try:
-            while t.is_alive():
-                t.join(timeout=1.0)
-        except KeyboardInterrupt:
-            pass
-        loop.call_soon_threadsafe(loop.stop)
-        t.join(timeout=5)
+    try:
+        caps = backend.capabilities()
+    except Exception:
+        caps = {}
+    if args.no_tray or not caps.get("tray", True):
+        _run_without_tray(t, loop)
+        return
+
+    # Lazy import: pystray initializes X11 at import time, which breaks --no-tray on headless hosts
+    try:
+        import pystray
+    except Exception as e:
+        print(f"[DroidDeck] 托盘不可用，以无托盘模式继续: {e}", flush=True)
+        _run_without_tray(t, loop)
         return
 
     def on_open(icon, item):
@@ -111,7 +138,10 @@ def main() -> None:
 
     def on_quit(icon, item):
         icon.stop()
-        loop.call_soon_threadsafe(loop.stop)
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except Exception:
+            pass
 
     menu = pystray.Menu(
         pystray.MenuItem("打开控制台", on_open, default=True),

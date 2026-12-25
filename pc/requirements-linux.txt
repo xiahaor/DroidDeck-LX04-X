@@ -1,0 +1,10 @@
+# Linux (X11 + KDE/GNOME) dependencies
+aiohttp>=3.9.0
+pillow>=10.0.0
+psutil>=5.9.0
+pystray>=0.19.5
+python-xlib>=0.33
+# uinput virtual keyboard (system package also works: python3-evdev / python-evdev)
+evdev>=1.6.0
+# 系统包（Arch: pacman -S python-gobject python-dbus python-evdev libappindicator libayatana-appindicator ; Debian/Ubuntu: python3-gi python3-dbus python3-evdev gir1.2-ayatanaappindicator3-0.1）
+# 外部命令：wpctl (pipewire) 或 pactl (pulseaudio)、dbus-monitor、adb、scrcpy、zenity/kdialog/yad（文件选择器，可选）

@@ -1,0 +1,7 @@
+{
+  "uuid": "droiddeck-window-bridge@droiddeck.local",
+  "name": "DroidDeck Window Bridge",
+  "description": "Exposes focused window, window list, window activation, and pointer position over a local session D-Bus interface for DroidDeck.",
+  "shell-version": ["45", "46", "47", "48"],
+  "version": 1
+}

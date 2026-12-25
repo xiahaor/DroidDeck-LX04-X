@@ -3,7 +3,9 @@ import base64
 import hashlib
 import io
 import json
+import os
 import re
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -11,6 +13,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
+
+from platforms import backend
 
 APP_NAME_MAP = {
     "cloudmusic": "网易云音乐",
@@ -274,10 +278,9 @@ def _extract_cover_and_color(raw_bytes: bytes) -> Tuple[str, str, bool]:
     return b64, color_hex, is_wide
 
 
+
 class MediaTracker:
     def __init__(self) -> None:
-        self._manager = None
-        self._winrt_ok = True
         self._current_key = ""
         self._cover_b64 = ""
         self._cover_id = ""
@@ -289,8 +292,6 @@ class MediaTracker:
         self._lyrics_loading: set = set()
         self._last_pos_sec = 0.0
         self._last_pos_ts = time.monotonic()
-        self._prev_raw_pos = -1.0
-        self._prev_last_updated_iso = ""
         self._duration_sec = 0.0
         self._is_playing = False
         self.offset_sec: float = 0.55
@@ -322,9 +323,12 @@ class MediaTracker:
     def force_load_lyrics(self) -> None:
         if self._current_key and self._current_title:
             self._lyrics_cache.pop(self._current_key, None)
-            asyncio.create_task(
-                self._load_lyrics_bg(self._current_key, self._current_title, self._current_artist, self._duration_sec)
-            )
+            try:
+                asyncio.create_task(
+                    self._load_lyrics_bg(self._current_key, self._current_title, self._current_artist, self._duration_sec)
+                )
+            except Exception:
+                pass
 
     def _lookup_lyric_window(self, key: str, pos_sec: float) -> Tuple[bool, str, str, str, str]:
         if key in self._lyrics_loading:
@@ -351,7 +355,7 @@ class MediaTracker:
         return True, prev_l, cur_l, next_l, next2_l
 
     def fast_tick(self) -> Optional[Dict[str, Any]]:
-        """Lightweight 100ms interpolated lyric tick; returns delta payload only when lyric changes."""
+        """Lightweight 100ms interpolated lyric tick; returns delta only when lyric changes."""
         if not self.latest.get("active") or not self._current_key:
             return None
         now_mono = time.monotonic()
@@ -364,7 +368,6 @@ class MediaTracker:
             progress = int(round(max(0.0, min(100.0, (est_pos / self._duration_sec) * 100.0))))
         else:
             progress = self.latest.get("progress", 0)
-
         has_lrc, prev_l, cur_l, next_l, next2_l = self._lookup_lyric_window(self._current_key, est_pos)
         pos_txt = _fmt_time(est_pos)
         dur_txt = _fmt_time(self._duration_sec) if self._duration_sec > 0 else ""
@@ -406,211 +409,99 @@ class MediaTracker:
             self._lyrics_loading.discard(key)
 
     async def poll(self) -> Dict[str, Any]:
-        if not self._winrt_ok:
-            return self.latest
         try:
-            from winrt.windows.media.control import (
-                GlobalSystemMediaTransportControlsSessionManager as SessionManager,
-                GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
-            )
-            from winrt.windows.storage.streams import Buffer, InputStreamOptions
+            state = await backend.media_poll()
         except Exception:
-            self._winrt_ok = False
+            state = None
+        if not state:
+            self._current_key = ""
+            self.latest = self._empty_state()
             return self.latest
-
-        try:
-            if self._manager is None:
-                self._manager = await SessionManager.request_async()
-            session = self._manager.get_current_session()
-            if session is None:
-                self._current_key = ""
-                self.latest = self._empty_state()
-                return self.latest
-
-            props = await session.try_get_media_properties_async()
-            pb = session.get_playback_info()
-            tl = session.get_timeline_properties()
-
-            title = (props.title or "").strip() if props else ""
-            artist = (props.artist or "").strip() if props else ""
-            app_id = session.source_app_user_model_id or ""
-            app_name = _friendly_app_name(app_id)
-            low_app_id = app_id.lower()
-            is_music_app = any(k in low_app_id for k in MUSIC_APP_HINTS)
-            is_video_app = any(k in low_app_id for k in VIDEO_APP_HINTS)
-            is_playing = bool(pb and pb.playback_status == PlaybackStatus.PLAYING)
-
-            if not title:
-                self.latest = self._empty_state()
-                return self.latest
-
-            # Robust SMTC timeline sync:
-            # Players like Folia update raw_pos continuously without refreshing last_updated_time,
-            # while players like NetEase freeze raw_pos and only refresh on seek/track-change.
-            raw_pos = tl.position.total_seconds() if (tl and tl.position) else 0.0
-            duration = tl.end_time.total_seconds() if (tl and tl.end_time) else 0.0
-            lu_iso = ""
-            lu_elapsed: Optional[float] = None
-            if tl and tl.last_updated_time:
-                try:
-                    lu = tl.last_updated_time
-                    if isinstance(lu, datetime):
-                        if lu.tzinfo is None:
-                            lu = lu.replace(tzinfo=timezone.utc)
-                        lu_iso = lu.isoformat()
-                        el = (datetime.now(timezone.utc) - lu).total_seconds()
-                        if 0.0 <= el <= 12.0:
-                            lu_elapsed = el
-                except Exception:
-                    pass
-            now_mono = time.monotonic()
-
-            track_key = f"{title}||{artist}"
-            if track_key != self._current_key:
-                self._current_key = track_key
-                self._current_title = title
-                self._current_artist = artist
-                # Guard against stale end-of-previous-track position right after song switch
-                init_pos = max(0.0, raw_pos)
-                if duration > 10.0 and init_pos >= duration - 1.5:
-                    init_pos = 0.0
-                elif is_playing and lu_elapsed is not None and init_pos > 0:
-                    init_pos = min(duration, init_pos + lu_elapsed) if duration > 0 else (init_pos + lu_elapsed)
-                self._last_pos_sec = init_pos
-                self._last_pos_ts = now_mono
-                self._prev_raw_pos = raw_pos
-                self._prev_last_updated_iso = lu_iso
-                self._cover_b64 = ""
-                self._cover_id = ""
-                self._cover_color = "#2A2438"
-                self._cover_wide = False
-
-                # Read album/video thumbnail once per track change
-                if props and props.thumbnail:
-                    try:
-                        stream = await props.thumbnail.open_read_async()
-                        size = int(stream.size)
-                        if 0 < size < 8 * 1024 * 1024:
-                            buf = Buffer(size)
-                            await stream.read_async(buf, size, InputStreamOptions.READ_AHEAD)
-                            raw_bytes = bytes(buf)
-                            b64, color_hex, is_wide = _extract_cover_and_color(raw_bytes)
-                            self._cover_b64 = b64
-                            self._cover_id = hashlib.md5(raw_bytes[:2048]).hexdigest()[:10]
-                            self._cover_color = color_hex
-                            self._cover_wide = is_wide
-                    except Exception:
-                        pass
-
-                media_type_init = "video" if (not is_music_app and (is_video_app or self._cover_wide)) else "music"
-                if media_type_init == "music":
-                    asyncio.create_task(self._load_lyrics_bg(track_key, title, artist, duration))
-            else:
-                raw_changed = abs(raw_pos - self._prev_raw_pos) > 0.05
-                lu_changed = bool(lu_iso and lu_iso != self._prev_last_updated_iso)
-                if raw_changed:
-                    # Player actively reported a new position (real-time tick or user seek) -> trust raw_pos directly!
-                    self._last_pos_sec = max(0.0, raw_pos)
-                    self._last_pos_ts = now_mono
-                elif lu_changed and is_playing and raw_pos >= 0:
-                    # Player refreshed last_updated_time (e.g. resume/seek to same point)
-                    synced = raw_pos + (lu_elapsed if lu_elapsed is not None else 0.0)
-                    self._last_pos_sec = max(0.0, synced)
-                    self._last_pos_ts = now_mono
-                elif not is_playing:
-                    # Freeze local estimate at current position while paused
-                    if self._is_playing:
-                        self._last_pos_sec = self._last_pos_sec + (now_mono - self._last_pos_ts)
-                    elif raw_pos > 0 and abs(raw_pos - self._last_pos_sec) > 1.5:
-                        self._last_pos_sec = raw_pos
-                    self._last_pos_ts = now_mono
-                elif not self._is_playing and is_playing:
-                    # Just resumed from pause -> reset monotonic anchor without jumping
-                    self._last_pos_ts = now_mono
-                self._prev_raw_pos = raw_pos
-                self._prev_last_updated_iso = lu_iso
-
-            if is_playing:
-                est_pos = self._last_pos_sec + (now_mono - self._last_pos_ts)
-                if raw_pos == 0 and duration == 0:
-                    self._last_pos_sec = est_pos
-                    self._last_pos_ts = now_mono
-            else:
-                est_pos = self._last_pos_sec
-            self._is_playing = is_playing
-            self._duration_sec = duration
-            if duration > 0:
-                est_pos = min(est_pos, duration)
-                progress = int(round(max(0.0, min(100.0, (est_pos / duration) * 100.0))))
-            else:
-                progress = 0
-
-            media_type = "video" if (not is_music_app and (is_video_app or self._cover_wide)) else "music"
-            has_lrc, lyric_prev, lyric_cur, lyric_next, lyric_next2 = self._lookup_lyric_window(track_key, est_pos)
-
-            self.latest = {
-                "active": True,
-                "media_type": media_type,
-                "has_lyrics": has_lrc,
-                "app": app_name,
-                "title": title,
-                "artist": artist or app_name,
-                "is_playing": is_playing,
-                "position": int(est_pos),
-                "duration": int(duration),
-                "pos_text": _fmt_time(est_pos),
-                "dur_text": _fmt_time(duration) if duration > 0 else "",
-                "progress": progress,
-                "lyric_prev": lyric_prev,
-                "lyric": lyric_cur,
-                "lyric_next": lyric_next,
-                "lyric_next2": lyric_next2,
-                "cover_id": self._cover_id,
-                "cover_b64": self._cover_b64,
-                "cover_color": self._cover_color,
-            }
+        title = str(state.get("title") or "")
+        if not title:
+            self._current_key = ""
+            self.latest = self._empty_state()
             return self.latest
-        except Exception:
-            return self.latest
+        artist = str(state.get("artist") or "")
+        app_name = str(state.get("app") or "")
+        is_playing = bool(state.get("is_playing"))
+        position = float(state.get("position") or 0.0)
+        duration = float(state.get("duration") or 0.0)
+        cover_raw = state.get("cover_raw")
+        media_type = str(state.get("media_type") or "music")
+        now_mono = time.monotonic()
+        track_key = f"{title}||{artist}"
+        if track_key != self._current_key:
+            self._current_key = track_key
+            self._current_title = title
+            self._current_artist = artist
+            self._last_pos_sec = max(0.0, position)
+            self._last_pos_ts = now_mono
+            self._cover_b64 = ""
+            self._cover_id = ""
+            self._cover_color = "#2A2438"
+            self._cover_wide = False
+            if media_type == "music":
+                asyncio.create_task(self._load_lyrics_bg(track_key, title, artist, duration))
+        else:
+            self._last_pos_sec = max(0.0, position)
+            self._last_pos_ts = now_mono
+
+        if cover_raw:
+            try:
+                cid = hashlib.md5(cover_raw[:2048]).hexdigest()[:10]
+                if cid != self._cover_id:
+                    b64, color_hex, is_wide = _extract_cover_and_color(cover_raw)
+                    self._cover_b64 = b64
+                    self._cover_id = cid
+                    self._cover_color = color_hex
+                    self._cover_wide = is_wide
+            except Exception:
+                pass
+        if self._cover_wide and media_type == "music":
+            media_type = "video"
+
+        self._is_playing = is_playing
+        self._duration_sec = duration
+        est_pos = max(0.0, position)
+        if duration > 0:
+            est_pos = min(est_pos, duration)
+            progress = int(round(max(0.0, min(100.0, (est_pos / duration) * 100.0))))
+        else:
+            progress = 0
+        has_lrc, lyric_prev, lyric_cur, lyric_next, lyric_next2 = self._lookup_lyric_window(track_key, est_pos)
+        self.latest = {
+            "active": True,
+            "media_type": media_type,
+            "has_lyrics": has_lrc,
+            "app": app_name or "媒体控制",
+            "title": title,
+            "artist": artist or app_name,
+            "is_playing": is_playing,
+            "position": int(est_pos),
+            "duration": int(duration),
+            "pos_text": _fmt_time(est_pos),
+            "dur_text": _fmt_time(duration) if duration > 0 else "",
+            "progress": progress,
+            "lyric_prev": lyric_prev,
+            "lyric": lyric_cur,
+            "lyric_next": lyric_next,
+            "lyric_next2": lyric_next2,
+            "cover_id": self._cover_id,
+            "cover_b64": self._cover_b64,
+            "cover_color": self._cover_color,
+        }
+        return self.latest
 
     async def control_session(self, cmd: str) -> Tuple[bool, str]:
-        """
-        Control the active Windows SMTC media session directly via WinRT RPC.
-        Completely bypasses keyboard SendInput, UIPI, DirectInput, and fullscreen game anti-cheat hooks.
-        """
         c = (cmd or "").strip().lower()
         if c not in ("play_pause", "next", "prev", "stop"):
             return False, ""
         try:
-            from winrt.windows.media.control import (
-                GlobalSystemMediaTransportControlsSessionManager as SessionManager,
-            )
-            if self._manager is None:
-                self._manager = await SessionManager.request_async()
-            session = self._manager.get_current_session()
-            if session is None:
-                sessions = self._manager.get_sessions()
-                if sessions and len(sessions) > 0:
-                    session = sessions[0]
-            if session is None:
-                return False, ""
-
-            ok = False
-            label = c
-            if c == "play_pause":
-                ok = bool(await session.try_toggle_play_pause_async())
-                label = "播放/暂停"
-            elif c == "next":
-                ok = bool(await session.try_skip_next_async())
-                label = "下一曲"
-            elif c == "prev":
-                ok = bool(await session.try_skip_previous_async())
-                label = "上一曲"
-            elif c == "stop":
-                ok = bool(await session.try_stop_async())
-                label = "停止播放"
+            ok, label = await backend.media_control(c)
             if ok:
                 return True, f"已执行: {label}"
         except Exception:
             pass
         return False, ""
+
