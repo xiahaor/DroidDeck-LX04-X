@@ -4,6 +4,7 @@ import io
 import os
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import List, Optional
 
@@ -13,6 +14,10 @@ from platforms.common import icons_dir
 
 
 def _gtk_theme_lookup(icon_name: str, size: int = 96) -> Optional[str]:
+    # Gtk.IconTheme touches GTK/display globals and must not run from worker threads
+    # when GTK/pystray owns the main thread.
+    if threading.current_thread() is not threading.main_thread():
+        return None
     try:
         import gi
         gi.require_version("Gtk", "3.0")
@@ -27,6 +32,31 @@ def _gtk_theme_lookup(icon_name: str, size: int = 96) -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+def _preferred_theme_names() -> List[str]:
+    names: List[str] = []
+    home = Path(os.path.expanduser("~"))
+    # Respect active GTK3 / KDE icon theme without touching GTK runtime
+    for cfg_path, prefix in (
+        (home / ".config" / "gtk-3.0" / "settings.ini", "gtk-icon-theme-name="),
+        (home / ".config" / "kdeglobals", "Theme="),
+    ):
+        try:
+            if not cfg_path.is_file():
+                continue
+            for line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if s.startswith(prefix):
+                    val = s.split("=", 1)[1].strip()
+                    if val and val not in names:
+                        names.append(val)
+        except Exception:
+            pass
+    for fb in ("hicolor", "breeze", "Adwaita", "Papirus"):
+        if fb not in names:
+            names.append(fb)
+    return names
 
 
 def _load_icon_file(path: str) -> Optional[Image.Image]:
@@ -100,31 +130,50 @@ def _find_icon_by_name(name: str) -> Optional[str]:
     if hit:
         return hit
     exts = (".svg", ".png", ".xpm")
-    for base in _theme_search_dirs():
-        if not base.exists() or not base.is_dir():
-            continue
+    pref_themes = _preferred_theme_names()
+    pref_sizes = ("scalable", "256x256", "128x128", "96x96", "64x64", "48x48")
+
+    def _search_theme_dir(sub: Path) -> Optional[str]:
         try:
-            subs = list(base.iterdir())
+            all_sizes = [d for d in sub.iterdir() if d.is_dir()]
+        except Exception:
+            return None
+        ordered = sorted(
+            all_sizes,
+            key=lambda d: (pref_sizes.index(d.name) if d.name in pref_sizes else len(pref_sizes), d.name),
+        )
+        for size_dir in ordered:
+            for ctx in ("apps", "places", "devices", "mimetypes"):
+                d = size_dir / ctx
+                if not d.is_dir():
+                    continue
+                for ext in exts:
+                    cand = d / (name + ext)
+                    if cand.exists():
+                        return str(cand)
+        return None
+
+    bases = [b for b in _theme_search_dirs() if b.exists() and b.is_dir()]
+    # 1) Active user themes first (matches desktop look without calling GTK)
+    for tname in pref_themes:
+        for base in bases:
+            sub = base / tname
+            if sub.is_dir():
+                hit = _search_theme_dir(sub)
+                if hit:
+                    return hit
+    # 2) Any other installed theme directory
+    for base in bases:
+        try:
+            subs = [d for d in base.iterdir() if d.is_dir()]
         except Exception:
             continue
         for sub in subs:
-            if not sub.is_dir():
+            if sub.name in pref_themes:
                 continue
-            try:
-                size_dirs = list(sub.iterdir())
-            except Exception:
-                continue
-            for size_dir in size_dirs:
-                if not size_dir.is_dir():
-                    continue
-                for ctx in ("apps", "places", "devices", "mimetypes"):
-                    d = size_dir / ctx
-                    if not d.is_dir():
-                        continue
-                    for ext in exts:
-                        cand = d / (name + ext)
-                        if cand.exists():
-                            return str(cand)
+            hit = _search_theme_dir(sub)
+            if hit:
+                return hit
     pixmaps = Path("/usr/share/pixmaps")
     if pixmaps.is_dir():
         for ext in exts:

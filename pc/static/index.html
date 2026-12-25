@@ -4888,11 +4888,18 @@
         btn.innerHTML = `<div class="app-pick-name">${escapeHtml(a.display)}</div><div class="app-pick-exe">${escapeHtml(sub)}</div>`;
         btn.onclick = async () => {
           toast(`正在提取「${a.display}」图标...`);
-          const r = await fetch("/api/apps/extract-icon", {
-            method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
-            body: JSON.stringify({ path: targetPath }),
-          }).then(x => x.json());
-          addQuickLaunchTile(a.display, targetPath, r.icon_image || "");
+          let iconImg = "";
+          try {
+            const resp = await fetch("/api/apps/extract-icon", {
+              method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
+              body: JSON.stringify({ path: targetPath }),
+            });
+            const r = await resp.json();
+            if (r && r.icon_image) iconImg = r.icon_image;
+          } catch (_) {
+            toast("图标提取失败，已使用默认图标添加");
+          }
+          addQuickLaunchTile(a.display, targetPath, iconImg);
         };
         grid.appendChild(btn);
       });

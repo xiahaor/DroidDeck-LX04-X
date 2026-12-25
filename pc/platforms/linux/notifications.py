@@ -32,70 +32,85 @@ class NotificationSource:
             self._stop.wait(2.0)
 
     def _run_monitor(self) -> None:
-        import dbus
-        import dbus.lowlevel
-        from dbus.mainloop.glib import DBusGMainLoop
-        from gi.repository import GLib
+        from gi.repository import Gio, GLib
 
-        mainloop = DBusGMainLoop(set_as_default=False)
-        conn = dbus.SessionBus(private=True, mainloop=mainloop)
-
-        def _filter(connection, message):
-            try:
-                if (message.get_interface() == "org.freedesktop.Notifications"
-                        and message.get_member() == "Notify"):
-                    args = message.get_args_list()
-                    if len(args) >= 5:
-                        app_raw = str(args[0] or "")
-                        title = str(args[3] or "")
-                        body = str(args[4] or "")
-                        if title or body:
-                            self._queue.put({
-                                "primary_id": "",
-                                "display_name": app_raw,
-                                "title": title[:80],
-                                "body": body[:200],
-                            })
-            except Exception:
-                pass
-            return dbus.lowlevel.HANDLER_RESULT_HANDLED
-
-        conn.add_message_filter(_filter)
-        # Subscribe to method calls to the notification daemon.
-        rule = (
-            "type='method_call',"
-            "interface='org.freedesktop.Notifications',"
-            "member='Notify'"
-        )
-        msg = dbus.lowlevel.MethodCallMessage(
-            "org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus.Monitoring", "BecomeMonitor",
-        )
-        msg.append(dbus.Array([rule], signature="s"), signature="as")
-        msg.append(dbus.UInt32(0), signature="u")
+        # Use a dedicated MainContext so this listener never fights GTK/pystray
+        # over the process-default GLib.MainContext (which causes 200% CPU livelock
+        # and deadlocks Gtk.IconTheme calls from worker threads).
+        ctx = GLib.MainContext()
+        ctx.push_thread_default()
+        conn = None
+        glib_loop = GLib.MainLoop(ctx)
         try:
-            conn.send_message_with_reply_and_block(msg, -1)
-        except Exception:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            raise
+            addr = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
+            conn = Gio.DBusConnection.new_for_address_sync(
+                addr,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None,
+                None,
+            )
 
-        glib_loop = GLib.MainLoop()
-        with self._lock:
-            self._conn = conn
-            self._glib_loop = glib_loop
-        try:
-            glib_loop.run()
+            def _filter(_connection, message, incoming):
+                try:
+                    if (
+                        incoming
+                        and message.get_message_type() == Gio.DBusMessageType.METHOD_CALL
+                        and message.get_interface() == "org.freedesktop.Notifications"
+                        and message.get_member() == "Notify"
+                    ):
+                        args = message.get_body().unpack() if message.get_body() is not None else ()
+                        if len(args) >= 5:
+                            app_raw = str(args[0] or "")
+                            title = str(args[3] or "")
+                            body = str(args[4] or "")
+                            if title or body:
+                                self._queue.put({
+                                    "primary_id": "",
+                                    "display_name": app_raw,
+                                    "title": title[:80],
+                                    "body": body[:200],
+                                })
+                        return None
+                except Exception:
+                    pass
+                return message
+
+            conn.add_filter(_filter)
+            rule = (
+                "type='method_call',"
+                "interface='org.freedesktop.Notifications',"
+                "member='Notify'"
+            )
+            conn.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.Monitoring",
+                "BecomeMonitor",
+                GLib.Variant("(asu)", ([rule], 0)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+            )
+            with self._lock:
+                self._conn = conn
+                self._glib_loop = glib_loop
+            if not self._stop.is_set():
+                glib_loop.run()
         finally:
             with self._lock:
                 if self._glib_loop is glib_loop:
                     self._glib_loop = None
                 if self._conn is conn:
                     self._conn = None
+            if conn is not None:
+                try:
+                    conn.close_sync(None)
+                except Exception:
+                    pass
             try:
-                conn.close()
+                ctx.pop_thread_default()
             except Exception:
                 pass
 
@@ -108,16 +123,12 @@ class NotificationSource:
                 break
         return out
 
-    def stop(self) -> None:
+def stop(self) -> None:
         self._stop.set()
         with self._lock:
             glib_loop = self._glib_loop
         if glib_loop is not None:
             try:
-                from gi.repository import GLib
-                GLib.idle_add(glib_loop.quit)
+                glib_loop.quit()
             except Exception:
-                try:
-                    glib_loop.quit()
-                except Exception:
-                    pass
+                pass
