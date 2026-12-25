@@ -1919,6 +1919,11 @@
         transition-duration: 0.01ms !important;
       }
     }
+
+    .session-pill.headless { background: rgba(245,158,11,.16); color:#FBBF24; border-color: rgba(245,158,11,.4); }
+    .cap-disabled { opacity:.42 !important; filter: grayscale(.6); pointer-events:none; }
+    .headless-banner { margin: 12px auto 0; max-width: 1240px; padding: 10px 14px; border-radius: 12px;
+      background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.35); color:#FBBF24; font-size: 13px; }
   </style>
 </head>
 <body>
@@ -1940,10 +1945,14 @@
     </div>
 
     <div class="status-group">
+      <span class="pill" id="sessionPill" style="display:none;">桌面会话</span>
       <span class="pill" id="lanPill">局域网 <b>检测中...</b></span>
       <span class="pill"><span class="dot off" id="clientDot"></span><b id="clientCount">0 台在线</b></span>
     </div>
   </header>
+  <div class="headless-banner" id="headlessBanner" style="display:none;">
+    ⚠ 无头模式：未检测到桌面会话，热键、窗口、媒体、通知等桌面功能不可用（服务端及设备面板仍正常运行）。
+  </div>
 
   <main>
     <!-- Tab 1: Bento Deck Editor -->
@@ -1968,7 +1977,7 @@
               <option value="6x3">6×3 仪表盘</option>
             </select>
             <span style="color:var(--muted);font-weight:600;margin-left:4px;">⚡ 自动切页绑定</span>
-            <input type="text" id="pageBindApps" placeholder="进程名逗号分隔，如 Code.exe, chrome.exe" />
+            <input type="text" id="pageBindApps" placeholder="进程名逗号分隔，如 code, chromium" />
             <select id="runningAppBindSelect"><option value="">+ 从运行中软件选择</option></select>
             <button class="btn" id="btnSaveBindApps" style="padding:5px 10px;font-size:12px;">保存绑定</button>
             <span class="fg-badge" id="fgAppBadge">当前前台: <b>检测中</b></span>
@@ -1985,6 +1994,7 @@
                   <div class="apk-top-pills">
                     <button class="apk-pill" id="apkPrevPage" title="上一页">‹</button>
                     <button class="apk-pill" id="apkNextPage" title="下一页">›</button>
+                    <button class="apk-pill" id="apkAppsToggle" title="应用抽屉预览">应用</button>
                     <button class="apk-pill" id="apkNightToggle" title="夜间亮度预览">夜</button>
                   </div>
                 </div>
@@ -2021,14 +2031,15 @@
               <option value="weather_card">真实天气卡片（当前气温 + 3天预报）</option>
               <option value="pomodoro_card">番茄钟 / 专注倒计时卡片</option>
               <option value="monitor">单指标监控卡片</option>
+              <option value="app_launcher">安卓应用卡片（原生应用启动器 / 打开应用列表）</option>
             </select>
           </div>
 
           <div class="form-grid">
-            <div class="form-row"><label>起始行 (0-2)</label><input type="number" id="fRow" min="0" max="2" /></div>
-            <div class="form-row"><label>起始列 (0-5)</label><input type="number" id="fCol" min="0" max="5" /></div>
-            <div class="form-row"><label>跨行数 (1-3)</label><input type="number" id="fRowSpan" min="1" max="3" /></div>
-            <div class="form-row"><label>跨列数 (1-6)</label><input type="number" id="fColSpan" min="1" max="6" /></div>
+            <div class="form-row"><label id="lblRow">起始行 (0-2)</label><input type="number" id="fRow" min="0" max="2" /></div>
+            <div class="form-row"><label id="lblCol">起始列 (0-5)</label><input type="number" id="fCol" min="0" max="5" /></div>
+            <div class="form-row"><label id="lblRowSpan">跨行数 (1-3)</label><input type="number" id="fRowSpan" min="1" max="3" /></div>
+            <div class="form-row"><label id="lblColSpan">跨列数 (1-6)</label><input type="number" id="fColSpan" min="1" max="6" /></div>
           </div>
 
           <div class="form-row">
@@ -2071,7 +2082,7 @@
               <select id="fActionKind">
                 <option value="hotkey">组合快捷键（如 win+shift+s / ctrl+shift+esc）</option>
                 <option value="media">媒体控制（mute / vol_up / vol_down / play_pause / next / prev）</option>
-                <option value="launch">启动程序（如 calc.exe / wt.exe）</option>
+                <option value="launch">启动程序（如 系统监视器 / 终端 / .desktop）</option>
                 <option value="open_url">打开网页（如 https://www.bilibili.com）</option>
                 <option value="shell">静默执行命令行</option>
                 <option value="system">系统操作（lock 锁屏 / show_desktop 显示桌面 / sleep 睡眠）</option>
@@ -2161,6 +2172,16 @@
             </div>
           </div>
 
+          <div id="appLauncherWidgetFields" style="display:none;">
+            <div class="form-row">
+              <label>设备端应用（留空 = 打开系统应用列表抽屉）</label>
+              <div style="display:flex;gap:6px;">
+                <select id="fDeviceApp" style="flex:1;"></select>
+                <button type="button" class="btn" id="btnRefreshDeviceApps" style="padding:6px 10px;font-size:12px;white-space:nowrap;">刷新</button>
+              </div>
+            </div>
+          </div>
+
           <div class="btn-group" style="margin-top:14px;">
             <button class="btn primary" id="btnApplyWidget">应用并同步</button>
             <button class="btn" id="btnTestWidget">测试动作</button>
@@ -2185,6 +2206,22 @@
           </div>
           <div id="adbStatusHint" class="hint" style="margin-bottom:12px;">正在检测 ADB 设备...</div>
           <div id="deviceList"></div>
+
+          <div style="border-top:1px solid var(--border); padding-top:14px; margin-top:14px;">
+            <div class="panel-title" style="margin-bottom:10px;">📺 设备系统桌面（将 DroidDeck 设为 LX04 的 Home）</div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button class="btn primary" id="btnSetAsHome">设为系统桌面</button>
+              <button class="btn" id="btnRestoreHome">恢复系统桌面</button>
+              <span class="hint" id="homeStatusHint" style="margin:0;">当前桌面: 检测中...</span>
+            </div>
+            <label class="checkbox-row" style="margin-top:8px;">
+              <input type="checkbox" id="cfgKioskMode" />
+              🔒 锁定模式（设备端显示「退出」按钮，需二次确认后才能离开；BACK 始终留在仪表盘）
+            </label>
+            <p class="hint" style="margin-top:8px;">
+              设为桌面后，按 Home 键 / 回到主屏会直接进入 DroidDeck 仪表盘；系统原桌面（MicoLauncher）不会被删除，随时可恢复。设备重启后依然生效。
+            </p>
+          </div>
 
           <div style="border-top:1px solid var(--border); padding-top:14px; margin-top:14px;">
             <div class="panel-title" style="margin-bottom:10px;">无线 ADB 连接</div>
@@ -2252,7 +2289,7 @@
 
           <div class="form-row" style="margin-top:10px;">
             <label>自定义本地 scrcpy 目录（留空使用内置 v5.0.1）</label>
-            <input type="text" id="sCustomDir" placeholder="例如 C:\Tools\scrcpy-win64" />
+            <input type="text" id="sCustomDir" placeholder="例如 /opt/scrcpy 或留空使用 PATH" />
           </div>
           <button class="btn primary" id="btnSaveScrcpy">保存投屏配置</button>
         </div>
@@ -2265,9 +2302,25 @@
         <div class="panel-card">
           <div class="panel-head"><div class="panel-title">服务与面板设置</div></div>
           <div class="form-row">
-            <label>电脑名称（设备自动发现时显示）</label>
+            <label>电脑名称（顶栏显示；局域网自动发现显示系统主机名）</label>
             <input type="text" id="cfgDeviceName" />
           </div>
+          <div class="form-row">
+            <label>设备配对令牌（音箱端连接时填入；非本机/非局域网访问必须提供）</label>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input type="text" id="cfgToken" readonly style="flex:1;font-family:ui-monospace,monospace;" />
+              <button type="button" class="btn" id="btnCopyToken" style="white-space:nowrap;">复制</button>
+              <button type="button" class="btn" id="btnRegenToken" style="white-space:nowrap;">重新生成</button>
+            </div>
+          </div>
+          <label class="checkbox-row" style="margin:2px 0 6px;">
+            <input type="checkbox" id="cfgTrustLan" checked />
+            局域网免令牌直连（家庭私网 192.168 / 10 / 172.16-31 自动信任，外网仍验令牌）
+          </label>
+          <label class="checkbox-row" style="margin:2px 0 8px;">
+            <input type="checkbox" id="cfgRequireToken" checked />
+            强制配对令牌（关闭后任何来源均免令牌，仅推荐可信网络）
+          </label>
           <div class="form-row">
             <label>歌词同步提前量（秒，正数=歌词更早出现，默认 0.55）</label>
             <input type="number" step="0.1" min="-3" max="3" id="cfgLyricOffset" />
@@ -2280,16 +2333,16 @@
             </div>
           </div>
           <label class="checkbox-row"><input type="checkbox" id="cfgKeepOn" /> 运行面板时保持设备屏幕常亮</label>
-          <label class="checkbox-row"><input type="checkbox" id="cfgAutoStart" /> Windows 开机静默自启（随系统启动并驻留右下角托盘，不弹浏览器）</label>
+          <label class="checkbox-row"><input type="checkbox" id="cfgAutoStart" /> 开机静默自启（随系统启动并驻留托盘，不弹浏览器）</label>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <label class="checkbox-row" style="flex:1;min-width:240px;"><input type="checkbox" id="cfgAutoWakeDevice" /> 电脑启动时自动唤醒设备并打开 DroidDeck（需已配对 USB 或无线 ADB）</label>
             <button type="button" class="btn" id="btnTestWakeDevice" style="white-space:nowrap;">⚡ 立即唤醒测试</button>
           </div>
-          <label class="checkbox-row"><input type="checkbox" id="cfgAutoSwitch" /> 开启智能自动切页（切换电脑前台软件时，设备自动切到对应绑定页面）</label>
+          <label class="checkbox-row"><input type="checkbox" id="cfgAutoSwitch" /> 开启智能自动切页（在电脑上点击鼠标时，设备自动切到当前前台软件绑定的页面）</label>
           <div class="form-row" style="margin-top:8px;">
-            <label>🎵 自动呼出全屏媒体的软件（切到这些软件时自动进入全屏播放，切走自动退出）</label>
+            <label>🎵 自动呼出全屏媒体的软件（点击鼠标时当前前台是这些软件则进入全屏播放，点击其他软件时退出）</label>
             <div style="display:flex;gap:8px;align-items:center;">
-              <input type="text" id="cfgMediaAutoApps" placeholder="进程名逗号分隔，如 cloudmusic.exe, QQMusic.exe" />
+              <input type="text" id="cfgMediaAutoApps" placeholder="进程名逗号分隔，如 spotify, chromium" />
               <select id="mediaAutoAppSelect" style="width:170px;"><option value="">+ 从运行中软件添加</option></select>
             </div>
           </div>
@@ -2300,7 +2353,7 @@
           <div id="onlineClients" class="hint">暂无设备连接到面板服务</div>
           <div style="margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.08);">
             <div class="panel-head" style="margin-bottom:10px;">
-              <div class="panel-title">🔔 电脑消息通知推送（Windows 原生）</div>
+              <div class="panel-title">🔔 电脑消息通知推送</div>
               <button type="button" class="btn primary" id="btnTestNotif" style="padding:5px 11px;font-size:12px;">🔔 发送测试通知</button>
             </div>
             <label class="checkbox-row"><input type="checkbox" id="cfgNotifEnabled" /> 开启电脑通知弹窗推送（支持微信 / QQ / 飞书 / 系统通知）</label>
@@ -2368,7 +2421,7 @@
           </div>
           <div style="display:flex;gap:8px;align-items:center;margin-top:4px;">
             <button type="button" class="btn primary" id="btnAddAgentApi">+ 添加 API 并查询</button>
-            <span class="hint">添加后即可在「仪表盘布局 → + 添加组件」中拖出 Agent 余额看板卡片（支持 NumberFlow 滚轮数字 + Tremor 曲线 + 活跃热力图）</span>
+            <span class="hint">添加后即可在「仪表盘布局 → ✨ 组件模板库」中拖出 Agent 余额看板卡片（支持 NumberFlow 滚轮数字 + Tremor 曲线 + 活跃热力图）</span>
           </div>
           <div class="agent-api-list" id="agentApiList"></div>
         </div>
@@ -2442,6 +2495,7 @@
       snow: `<path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M8 15h.01M8 19h.01M12 17h.01M12 21h.01M16 15h.01M16 19h.01"/>`,
       storm: `<path d="M6 16.326A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 .5 8.973"/><path d="m13 12-3 5h4l-3 5"/>`,
       folder: `<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>`,
+      apps: `<rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/>`,
       timer: `<line x1="10" x2="14" y1="2" y2="2"/><line x1="12" x2="15" y1="14" y2="11"/><circle cx="12" cy="14" r="8"/>`,
     };
     const SWATCHES = ["#16161A","#27272A","#E5534B","#8B5CF6","#F59E0B","#3B82F6","#10B981","#0EA5E9","#EC4899","#6366F1"];
@@ -2512,7 +2566,8 @@
       { name: "专注锁屏 (1×1)", desc: "离开座位一键锁定电脑", icon: "moon", color: "#3B82F6", tpl: { rowSpan:1, colSpan:1, type:"action", label:"锁屏", icon:"moon", color:"#3B82F6", action:{kind:"system",value:"lock"} } },
       { name: "显示桌面 (1×1)", desc: "老板键 / 一键返回桌面", icon: "monitor", color: "#10B981", tpl: { rowSpan:1, colSpan:1, type:"action", label:"显示桌面", icon:"monitor", color:"#10B981", action:{kind:"system",value:"show_desktop"} } },
       { name: "任务管理器 (1×1)", desc: "快速打开任务管理器", icon: "sliders", color: "#0EA5E9", tpl: { rowSpan:1, colSpan:1, type:"action", label:"任务管理", icon:"sliders", color:"#0EA5E9", action:{kind:"hotkey",value:"ctrl+shift+esc"} } },
-      { name: "打开终端 (1×1)", desc: "启动 Windows Terminal", icon: "terminal", color: "#6366F1", tpl: { rowSpan:1, colSpan:1, type:"action", label:"终端", icon:"terminal", color:"#6366F1", action:{kind:"launch",value:"wt.exe"} } },
+      { name: "安卓应用卡片 (1×1)", desc: "点击直接启动设备上安装的原生应用；留空包名则打开应用列表抽屉", icon: "apps", color: "#18181C", tpl: { rowSpan:1, colSpan:1, type:"app_launcher", label:"应用", icon:"apps", color:"#18181C", app_package:"", app_activity:"" } },
+      { name: "打开终端 (1×1)", desc: "启动系统终端", icon: "terminal", color: "#6366F1", tpl: { rowSpan:1, colSpan:1, type:"action", label:"终端", icon:"terminal", color:"#6366F1", action:{kind:"launch",value:"xterm"} } },
     ];
 
     function svgIcon(name, size = 24) {
@@ -2572,6 +2627,11 @@
       document.getElementById("weatherFields").style.display = (t === "weather_card") ? "block" : "none";
       document.getElementById("systemRingFields").style.display = (t === "system_rings") ? "block" : "none";
       document.getElementById("agentBalanceFields").style.display = (t === "agent_balance") ? "block" : "none";
+      const alFields = document.getElementById("appLauncherWidgetFields");
+      if (alFields) {
+        alFields.style.display = (t === "app_launcher") ? "block" : "none";
+        if (t === "app_launcher") loadDeviceApps();
+      }
       if (t === "system_rings") renderSystemSlotPicker();
       if (t === "agent_balance") populateAgentTargetSelect();
     }
@@ -2736,11 +2796,18 @@
       sel.value = cur;
     }
 
+    let _lastAgentApiSig = null;
     function renderAgentApiManager() {
       const box = document.getElementById("agentApiList");
       if (!box || !config) return;
       const cfgs = config.agents || [];
       const liveProvs = (metrics.agents && Array.isArray(metrics.agents.providers)) ? metrics.agents.providers : [];
+      const sig = JSON.stringify({
+        c: cfgs.map(x => [x.id, x.name, x.provider, x.base_url, x.api_key]),
+        l: liveProvs.map(p => [p.id, p.ok, p.symbol, p.balance, p.used_today, p.error]),
+      });
+      if (sig === _lastAgentApiSig) return;
+      _lastAgentApiSig = sig;
       if (cfgs.length === 0) {
         box.innerHTML = `<div class="hint">尚未接入任何 Agent API，请在上方选择服务商并填入 API Key 添加。</div>`;
         return;
@@ -2977,44 +3044,6 @@
       });
     }
 
-    function renderBatterySlotPicker() {
-      const box = document.getElementById("batterySlotList");
-      const hint = document.getElementById("batSlotHint");
-      if (!box || !config) return;
-      const page = getCurrentPage();
-      const b = (page.buttons || []).find(x => x.id === selectedId);
-      if (!b) return;
-      const maxSlots = Math.min(6, (b.colSpan || 1) * (b.rowSpan || 1));
-      if (hint) hint.textContent = `当前 ${b.colSpan || 1}×${b.rowSpan || 1} 最多显示 ${maxSlots} 台`;
-      const live = Array.isArray(metrics.batteries) ? metrics.batteries : [];
-      if (!Array.isArray(b.devices)) b.devices = [];
-      box.innerHTML = "";
-      if (live.length === 0) {
-        box.innerHTML = `<span class="hint">暂未检测到带电量上报的外设（请连接蓝牙外设或安卓手机后点「刷新外设」）</span>`;
-        return;
-      }
-      live.forEach(d => {
-        const chip = document.createElement("button");
-        chip.type = "button";
-        const active = b.devices.includes(d.id);
-        chip.className = "slot-chip" + (active ? " active" : "");
-        chip.innerHTML = `${ringIconSvg(d.kind || "headphones", 13)}<span>${escapeHtml(d.name)} (${d.percent}%)</span>`;
-        chip.onclick = () => {
-          const idx = b.devices.indexOf(d.id);
-          if (idx >= 0) {
-            b.devices.splice(idx, 1);
-          } else {
-            if (b.devices.length >= maxSlots) b.devices.shift();
-            b.devices.push(d.id);
-          }
-          renderBatterySlotPicker();
-          renderDeck();
-          saveConfig("已更新外设电量显示列表并同步");
-        };
-        box.appendChild(chip);
-      });
-    }
-
     function renderSystemSlotPicker() {
       const box = document.getElementById("systemSlotList");
       const hint = document.getElementById("sysSlotHint");
@@ -3087,8 +3116,11 @@
       config.deck.pages.forEach((p, idx) => {
         const b = document.createElement("button");
         b.className = "page-chip" + (idx === currentPageIdx ? " active" : "");
-        b.textContent = p.name;
-        b.title = "单击切换 · 双击重命名 · 拖拽调整顺序";
+        const boundApps = Array.isArray(p.bind_apps) ? p.bind_apps : (p.bind_apps ? [p.bind_apps] : []);
+        b.textContent = p.name + (boundApps.length ? " · " + boundApps.length : "");
+        b.title = boundApps.length
+          ? "自动切页绑定: " + boundApps.join(", ") + "\n单击切换 · 双击重命名 · 拖拽调整顺序"
+          : "未绑定自动切页 · 单击切换 · 双击重命名 · 拖拽调整顺序";
         b.draggable = true;
         b.onclick = () => {
           fsPreviewMode = false;
@@ -3261,16 +3293,16 @@
           <div class="fs-inner col" style="padding:14px 20px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
               <span class="media-app-badge" style="background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.16);padding:3px 10px;border-radius:99px;font-size:11px;font-weight:700;">
-                <span class="eq-mini ${playingCls}"><i></i><i></i><i></i><i></i></span><span>🎬 ${m.app || "视频播放"}</span>
+                <span class="eq-mini ${playingCls}"><i></i><i></i><i></i><i></i></span><span>🎬 ${escapeHtml(m.app || "视频播放")}</span>
               </span>
               ${actionsHtml}
             </div>
             <div style="display:flex;align-items:center;gap:16px;flex:1;min-height:0;">
               ${videoThumb}
               <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
-                <div style="font-size:17px;font-weight:800;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;text-shadow:0 2px 10px rgba(0,0,0,0.5);">${m.title || "未播放视频"}</div>
-                <div style="font-size:12px;color:rgba(228,228,231,0.72);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${m.artist && m.artist !== m.app ? m.artist : (m.is_playing ? "正在播放视频" : "已暂停")}</div>
-                ${timeText ? `<div style="font-size:12px;font-weight:700;color:#7dd3fc;font-variant-numeric:tabular-nums;">${timeText}</div>` : ""}
+                <div style="font-size:17px;font-weight:800;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;text-shadow:0 2px 10px rgba(0,0,0,0.5);">${escapeHtml(m.title || "未播放视频")}</div>
+                <div style="font-size:12px;color:rgba(228,228,231,0.72);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(m.artist && m.artist !== m.app ? m.artist : (m.is_playing ? "正在播放视频" : "已暂停"))}</div>
+                ${timeText ? `<div style="font-size:12px;font-weight:700;color:#7dd3fc;font-variant-numeric:tabular-nums;">${escapeHtml(timeText)}</div>` : ""}
               </div>
             </div>
             <div>
@@ -3295,16 +3327,16 @@
           : `<div class="media-cover" style="position:relative;z-index:2;width:32px;height:32px;border-radius:8px;"></div>`;
         const centerStage = hasLyrics ? `
             <div class="fs-stage-center">
-              <div class="fs-l-prev">${m.lyric_prev || ""}</div>
-              <div class="fs-l-cur ${riseCls}">${m.lyric}</div>
-              <div class="fs-l-next">${m.lyric_next || ""}</div>
-              <div class="fs-l-next2">${m.lyric_next2 || ""}</div>
+              <div class="fs-l-prev">${escapeHtml(m.lyric_prev || "")}</div>
+              <div class="fs-l-cur ${riseCls}">${escapeHtml(m.lyric)}</div>
+              <div class="fs-l-next">${escapeHtml(m.lyric_next || "")}</div>
+              <div class="fs-l-next2">${escapeHtml(m.lyric_next2 || "")}</div>
             </div>
         ` : `
             <div class="fs-stage-center">
-              <div class="fs-l-cur" style="font-size:26px;">${m.title || "未播放媒体"}</div>
-              <div class="fs-l-next">${m.artist || ""}</div>
-              ${timeText ? `<div style="font-size:12px;color:#7dd3fc;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums;">${timeText}</div>` : ""}
+              <div class="fs-l-cur" style="font-size:26px;">${escapeHtml(m.title || "未播放媒体")}</div>
+              <div class="fs-l-next">${escapeHtml(m.artist || "")}</div>
+              ${timeText ? `<div style="font-size:12px;color:#7dd3fc;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums;">${escapeHtml(timeText)}</div>` : ""}
             </div>
         `;
         box.innerHTML = `
@@ -3313,10 +3345,10 @@
               <div style="display:flex;align-items:center;gap:8px;min-width:0;">
                 ${miniCover}
                 <div style="min-width:0;">
-                  <div style="font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${m.title || "未播放媒体"}</div>
+                  <div style="font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(m.title || "未播放媒体")}</div>
                   <div style="display:flex;align-items:center;gap:6px;font-size:10.5px;color:#b8b8c2;">
                     <span class="eq-mini ${playingCls}"><i></i><i></i><i></i><i></i></span>
-                    <span>${m.artist || "打开音乐即可同步"}</span>
+                    <span>${escapeHtml(m.artist || "打开音乐即可同步")}</span>
                   </div>
                 </div>
               </div>
@@ -3334,15 +3366,15 @@
         box.style.background = `linear-gradient(135deg, ${tint} 0%, #0b0b0f 100%)`;
         const posterCenter = hasLyrics ? `
             <div class="fs-stage-center">
-              <div class="fs-l-cur ${riseCls}" style="font-size:27px;">${m.lyric}</div>
-              <div class="fs-l-next">${m.lyric_next || ""}</div>
-              <div style="font-size:11px;color:rgba(228,228,231,0.65);margin-top:4px;">${m.artist || ""} · ${m.app || ""}</div>
+              <div class="fs-l-cur ${riseCls}" style="font-size:27px;">${escapeHtml(m.lyric)}</div>
+              <div class="fs-l-next">${escapeHtml(m.lyric_next || "")}</div>
+              <div style="font-size:11px;color:rgba(228,228,231,0.65);margin-top:4px;">${escapeHtml(m.artist || "")} · ${escapeHtml(m.app || "")}</div>
             </div>
         ` : `
             <div class="fs-stage-center">
-              <div class="fs-l-cur" style="font-size:28px;">${m.title || "未播放媒体"}</div>
-              <div class="fs-l-next">${m.artist || ""}</div>
-              ${timeText ? `<div style="font-size:12px;color:#7dd3fc;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums;">${timeText}</div>` : ""}
+              <div class="fs-l-cur" style="font-size:28px;">${escapeHtml(m.title || "未播放媒体")}</div>
+              <div class="fs-l-next">${escapeHtml(m.artist || "")}</div>
+              ${timeText ? `<div style="font-size:12px;color:#7dd3fc;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums;">${escapeHtml(timeText)}</div>` : ""}
             </div>
         `;
         box.innerHTML = `
@@ -3350,7 +3382,7 @@
           <div class="fs-poster-scrim"></div>
           <div class="fs-inner col">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-              <span class="media-app-badge" style="font-size:12px;font-weight:700;"><span class="eq-mini ${playingCls}"><i></i><i></i><i></i><i></i></span><span>${m.title || "未播放媒体"}</span></span>
+              <span class="media-app-badge" style="font-size:12px;font-weight:700;"><span class="eq-mini ${playingCls}"><i></i><i></i><i></i><i></i></span><span>${escapeHtml(m.title || "未播放媒体")}</span></span>
               ${actionsHtml}
             </div>
             ${posterCenter}
@@ -3368,13 +3400,13 @@
           : `<div class="fs-cover" style="position:relative;z-index:2;width:154px;height:154px;border-radius:16px;"></div>`;
         const vinylMid = hasLyrics ? `
               <div style="display:flex;flex-direction:column;gap:4px;">
-                <div class="fs-l-prev">${m.lyric_prev || ""}</div>
-                <div class="fs-l-cur ${riseCls}" style="font-size:20px;">${m.lyric}</div>
-                <div class="fs-l-next" style="font-size:13px;">${m.lyric_next || ""}</div>
+                <div class="fs-l-prev">${escapeHtml(m.lyric_prev || "")}</div>
+                <div class="fs-l-cur ${riseCls}" style="font-size:20px;">${escapeHtml(m.lyric)}</div>
+                <div class="fs-l-next" style="font-size:13px;">${escapeHtml(m.lyric_next || "")}</div>
               </div>
         ` : `
               <div style="display:flex;flex-direction:column;gap:6px;">
-                ${timeText ? `<div style="font-size:15px;font-weight:700;color:#7dd3fc;font-variant-numeric:tabular-nums;">${timeText}</div>` : ""}
+                ${timeText ? `<div style="font-size:15px;font-weight:700;color:#7dd3fc;font-variant-numeric:tabular-nums;">${escapeHtml(timeText)}</div>` : ""}
                 <div style="font-size:12px;color:rgba(228,228,231,0.55);">${m.is_playing ? "沉浸聆听中" : "已暂停播放"}</div>
               </div>
         `;
@@ -3386,14 +3418,14 @@
                 ${coverHtml}
               </div>
               <span class="media-app-badge" style="background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.14);padding:3px 10px;border-radius:99px;font-size:10.5px;">
-                <span class="eq-mini ${playingCls}"><i></i><i></i><i></i><i></i></span><span>${m.app || "媒体播放"}</span>
+                <span class="eq-mini ${playingCls}"><i></i><i></i><i></i><i></i></span><span>${escapeHtml(m.app || "媒体播放")}</span>
               </span>
             </div>
             <div class="fs-right">
               <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
                 <div style="min-width:0;">
-                  <div class="fs-title" style="font-size:18px;">${m.title || "未播放媒体"}</div>
-                  <div class="fs-artist">${m.artist || "打开音乐即可自动同步"}</div>
+                  <div class="fs-title" style="font-size:18px;">${escapeHtml(m.title || "未播放媒体")}</div>
+                  <div class="fs-artist">${escapeHtml(m.artist || "打开音乐即可自动同步")}</div>
                 </div>
                 ${actionsHtml}
               </div>
@@ -3429,7 +3461,7 @@
         fsManualOverride = true;
         fsStyle = (effStyle + 1) % FS_STYLE_NAMES.length;
         if (isVideo && fsStyle !== 3) {
-          fetch("/api/media/force-lyrics", { method: "POST" }).catch(() => {});
+          fetch("/api/media/force-lyrics", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: "{}" }).catch(() => {});
         }
         renderFullscreenMediaPreview();
       };
@@ -3477,6 +3509,22 @@
     }
 
     function renderDeck() {
+      if (appDrawerPreview) {
+        if (!config) return;
+        const screenD = document.getElementById("lx04Screen");
+        const topbarD = document.getElementById("apkTopbar");
+        const gridD = document.getElementById("bentoGrid");
+        const fsBoxD = document.getElementById("fsMediaPreview");
+        const flipBoxD = document.getElementById("fsFlipClock");
+        screenD.className = "lx04-screen bento-mode";
+        topbarD.style.display = "flex";
+        gridD.style.display = "grid";
+        screenD.style.filter = nightPreview ? "brightness(0.45)" : "none";
+        fsBoxD.classList.remove("active");
+        flipBoxD.classList.remove("active");
+        renderAppDrawerPreview();
+        return;
+      }
       if (!config) return;
       renderPagesBar();
       const screen = document.getElementById("lx04Screen");
@@ -3550,13 +3598,13 @@
             : `<div class="vinyl-wrap ${playingCls}" style="width:66px;height:50px;"><div class="vinyl-disc" style="width:44px;height:44px;"></div>${coverHtml}</div>`;
           el.innerHTML = `
             <div class="media-top">
-              <span class="media-app-badge"><span class="eq-mini ${playingCls}"><i></i><i></i><i></i><i></i></span><span>${isVideo ? "🎬 " : ""}${m.app || b.label || "媒体控制"}</span></span>
+              <span class="media-app-badge"><span class="eq-mini ${playingCls}"><i></i><i></i><i></i><i></i></span><span>${isVideo ? "🎬 " : ""}${escapeHtml(m.app || b.label || "媒体控制")}</span></span>
             </div>
             <div class="media-mid">
               <div class="media-meta">
-                <div class="media-title">${m.title || "未播放媒体"}</div>
-                <div class="media-artist">${m.artist || "打开音乐/视频即可同步"}</div>
-                ${subLine ? `<div class="media-lyric ${hasLyric ? '' : 'empty'}" style="${hasLyric ? '' : 'color:#7dd3fc;font-variant-numeric:tabular-nums;'}">${subLine}</div>` : ""}
+                <div class="media-title">${escapeHtml(m.title || "未播放媒体")}</div>
+                <div class="media-artist">${escapeHtml(m.artist || "打开音乐/视频即可同步")}</div>
+                ${subLine ? `<div class="media-lyric ${hasLyric ? '' : 'empty'}" style="${hasLyric ? '' : 'color:#7dd3fc;font-variant-numeric:tabular-nums;'}">${escapeHtml(subLine)}</div>` : ""}
               </div>
               ${artArea}
             </div>
@@ -3590,7 +3638,7 @@
           const hist = isMem ? metrics.mem_history : metrics.cpu_history;
           const accent = b.accent || (isMem ? "#38bdf8" : "#22c55e");
           el.innerHTML = `
-            <div class="spark-label">${b.label || (isMem ? "内存" : "CPU")}</div>
+            <div class="spark-label">${escapeHtml(b.label || (isMem ? "内存" : "CPU"))}</div>
             <div class="spark-val">${val}</div>
             ${buildSparkSvg(hist, accent)}
           `;
@@ -3612,7 +3660,9 @@
           const isHoriz = (b.colSpan || 1) > (b.rowSpan || 1);
           el.classList.add("tile-vol");
           if (isHoriz) el.classList.add("vol-horiz");
-          const vol = Math.max(0, Math.min(100, Math.round(metrics.volume ?? 50)));
+          const rawVol = Math.max(0, Math.min(100, Math.round(metrics.volume ?? 50)));
+          const isMuted = !!metrics.muted;
+          const vol = isMuted ? 0 : rawVol;
           const accent = b.accent || "#38BDF8";
           el.style.setProperty("--wake-accent", accent);
           const barCount = isHoriz ? Math.min(34, 14 + (b.colSpan || 2) * 6) : Math.min(24, 10 + (b.rowSpan || 2) * 6);
@@ -3625,16 +3675,16 @@
           if (isHoriz) {
             el.innerHTML = `
               <div class="vol-top-row">
-                <div class="vol-head">${svgIcon("volume", 13)}<span>${b.label || "音量"}</span></div>
-                <div class="vol-pill"><span class="vol-num">${vol}</span><small>%</small></div>
+                <div class="vol-head">${svgIcon("volume", 13)}<span>${escapeHtml(b.label || "音量")}</span></div>
+                <div class="vol-pill"><span class="vol-num">${isMuted ? 0 : vol}</span><small>%</small></div>
               </div>
               <div class="vol-track horizontal" id="volTrack_${b.id}">${barsHtml}</div>
             `;
           } else {
             el.innerHTML = `
-              <div class="vol-head">${svgIcon("volume", 13)}<span>${b.label || "音量"}</span></div>
+              <div class="vol-head">${svgIcon("volume", 13)}<span>${escapeHtml(b.label || "音量")}</span></div>
               <div class="vol-track vertical" id="volTrack_${b.id}">${barsHtml}</div>
-              <div style="display:flex;justify-content:center;"><div class="vol-pill"><span class="vol-num">${vol}</span><small>%</small></div></div>
+              <div style="display:flex;justify-content:center;"><div class="vol-pill"><span class="vol-num">${isMuted ? 0 : vol}</span><small>%</small></div></div>
             `;
           }
           const track = el.querySelector(".vol-track");
@@ -3696,6 +3746,7 @@
             pointerRatio = ratio;
             const pct = Math.round(ratio * 100);
             metrics.volume = pct;
+            metrics.muted = false;
             updateBarsState(pct);
             if (!wakeRaf) wakeRaf = requestAnimationFrame(paintWakeFrame);
             return pct;
@@ -3715,7 +3766,7 @@
               window.removeEventListener("mousemove", onMove);
               window.removeEventListener("mouseup", onUp);
               fetch("/api/volume", {
-                method: "POST", headers: {"Content-Type": "application/json"},
+                method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
                 body: JSON.stringify({ value: lastVal }),
               });
             };
@@ -3730,8 +3781,8 @@
           el.innerHTML = `
             <div class="ov-top">
               <div>
-                <div style="font-size:13px;font-weight:700;">${b.label || "系统状态"}</div>
-                <div class="ov-sub">下载 ${metrics.net_down_text || "0 B/s"}</div>
+                <div style="font-size:13px;font-weight:700;">${escapeHtml(b.label || "系统状态")}</div>
+                <div class="ov-sub">下载 ${escapeHtml(metrics.net_down_text || "0 B/s")}</div>
               </div>
               <div class="ov-big">${mem}%</div>
             </div>
@@ -3753,8 +3804,8 @@
           const hillFront = wxIcon === "snow" ? "#94a3b8" : (wxIcon === "rain" || wxIcon === "storm" ? "#2a9d8f" : "#6a994e");
           const daysHtml = days.slice(0, 3).map((d, idx) => `
             <div class="vwx-day-col ${idx === 0 ? 'active' : ''}">
-              <span class="vwx-day-label">${d.label}</span>
-              <span class="vwx-day-val">${d.max}°</span>
+              <span class="vwx-day-label">${escapeHtml(d.label)}</span>
+              <span class="vwx-day-val">${escapeHtml(d.max)}°</span>
             </div>
           `).join("");
           el.innerHTML = `
@@ -3776,7 +3827,7 @@
                   <path d="M7 7 h6 v6 h-6 z" fill="white"></path>
                   <path d="M4 4 h2 v2 h-2 z M14 4 h2 v2 h-2 z M4 14 h2 v2 h-2 z M14 14 h2 v2 h-2 z" fill="white" opacity="0.6"></path>
                 </svg>
-                <span>${w.city || "北京"} · ${w.desc || "晴"}</span>
+                <span>${escapeHtml(w.city || "北京")} · ${escapeHtml(w.desc || "晴")}</span>
               </div>
               ${(b.rowSpan || 1) >= 2 && days.length ? `<div class="vwx-forecast">${daysHtml}</div>` : `<div style="height:6px;"></div>`}
             </div>
@@ -3788,7 +3839,7 @@
           const stTxt = p.done ? "专注完成!" : (p.running ? "专注中 · 点击暂停" : (p.state === "paused" ? "已暂停 · 点击继续" : "点击开始 25 分钟"));
           el.innerHTML = `
             <div class="pomo-top">
-              <span>🍅 ${b.label || "番茄专注"}</span>
+              <span>🍅 ${escapeHtml(b.label || "番茄专注")}</span>
               <button type="button" class="pomo-reset" data-pomo="reset">重置</button>
             </div>
             <div class="pomo-time">${p.text || "25:00"}</div>
@@ -3800,7 +3851,7 @@
           const rst = el.querySelector("[data-pomo='reset']");
           if (rst) rst.onclick = (ev) => {
             ev.stopPropagation();
-            fetch("/api/pomodoro", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ cmd: "reset" }) }).then(() => poll());
+            fetch("/api/pomodoro", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: JSON.stringify({ cmd: "reset" }) }).then(() => poll());
           };
         } else if (b.type === "agent_balance") {
           el.classList.add("tile-agent");
@@ -3974,9 +4025,20 @@
                        b.metric === "memory" ? (Math.round(metrics.mem_percent ?? 0) + "%") :
                        (Math.round(metrics.cpu_percent ?? 0) + "%");
           el.innerHTML = `
-            <div class="clock-date">${b.label || b.metric}</div>
-            <div class="clock-time" style="font-size:22px;">${mVal}</div>
+            <div class="clock-date">${escapeHtml(b.label || b.metric)}</div>
+            <div class="clock-time" style="font-size:22px;">${escapeHtml(mVal)}</div>
           `;
+        } else if (b.type === "app_launcher") {
+          el.classList.add("tile-action");
+          el.style.background = b.color || "#18181C";
+          const pkg = (b.app_package || "").trim();
+          const svgSz = pg.isBig ? 36 : 30;
+          const lblStyle = pg.isBig ? "font-size:13px;margin-top:8px;" : "";
+          const imgSz = Math.round(svgSz * 1.15);
+          const appIcon = pkg && deviceAppIconUrl(pkg)
+            ? `<img src="${deviceAppIconUrl(pkg)}" style="width:${imgSz}px;height:${imgSz}px;object-fit:contain;border-radius:8px;filter:drop-shadow(0 2px 5px rgba(0,0,0,0.4));" onerror="this.outerHTML=svgIcon('apps', ${svgSz})" alt="" />`
+            : svgIcon("apps", svgSz);
+          el.innerHTML = `${appIcon}<div class="tile-action-label" style="${lblStyle}">${escapeHtml(b.label || (pkg ? pkg : "应用"))}</div>`;
         } else {
           el.classList.add("tile-action");
           el.style.background = b.color || "#3B82F6";
@@ -3986,7 +4048,7 @@
           const iconHtml = b.icon_image
             ? `<img src="/api/icons/${encodeURIComponent(b.icon_image)}" style="width:${imgSz}px;height:${imgSz}px;border-radius:${pg.isBig ? 12 : 7}px;object-fit:contain;filter:drop-shadow(0 3px 6px rgba(0,0,0,0.35));" alt="" />`
             : svgIcon(b.icon || "sparkles", svgSz);
-          el.innerHTML = `${iconHtml}<div class="tile-action-label" style="${lblStyle}">${b.label || "按钮"}</div>`;
+          el.innerHTML = `${iconHtml}<div class="tile-action-label" style="${lblStyle}">${escapeHtml(b.label || "按钮")}</div>`;
         }
 
         el.onclick = () => {
@@ -4013,7 +4075,15 @@
             return;
           }
           if (b.type === "pomodoro_card") {
-            fetch("/api/pomodoro", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ cmd: "toggle" }) }).then(() => poll());
+            fetch("/api/pomodoro", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: JSON.stringify({ cmd: "toggle" }) }).then(() => poll());
+            return;
+          }
+          if (b.type === "app_launcher") {
+            if (!(b.app_package || "").trim()) { toast("该卡片未指定应用包名（点击设备端会打开应用列表）"); return; }
+            toast(`正在启动设备端应用 ${b.app_package}...`);
+            fetch("/api/device/launch", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
+              body: JSON.stringify({ package: b.app_package, activity: b.app_activity || "" }) })
+              .then(r => r.json()).then(r => toast(r.message || (r.ok ? "已启动" : "启动失败")));
             return;
           }
           if (b.action?.kind === "folder") {
@@ -4061,7 +4131,7 @@
       const mm = String(now.getMinutes()).padStart(2, "0");
       const ss = String(now.getSeconds()).padStart(2, "0");
       const w = metrics.weather || {};
-      const wStr = w.city ? `${w.city} ${w.temp ?? "--"}° ${w.desc || ""}` : "";
+      const wStr = w.city ? `${escapeHtml(w.city)} ${escapeHtml(w.temp ?? "--")}° ${escapeHtml(w.desc || "")}` : "";
       box.innerHTML = `
         <div class="flip-pair">
           <div class="flip-card">${hh}</div>
@@ -4291,6 +4361,24 @@
 
     function loadSelectedToForm() {
       const page = getCurrentPage();
+      const gridCols = Math.max(1, page?.cols || config?.deck?.cols || 6);
+      const gridRows = Math.max(1, page?.rows || config?.deck?.rows || 3);
+      const fRowEl = document.getElementById("fRow");
+      const fColEl = document.getElementById("fCol");
+      const fRowSpanEl = document.getElementById("fRowSpan");
+      const fColSpanEl = document.getElementById("fColSpan");
+      if (fRowEl) fRowEl.max = String(gridRows - 1);
+      if (fColEl) fColEl.max = String(gridCols - 1);
+      if (fRowSpanEl) fRowSpanEl.max = String(gridRows);
+      if (fColSpanEl) fColSpanEl.max = String(gridCols);
+      const lblRow = document.getElementById("lblRow");
+      const lblCol = document.getElementById("lblCol");
+      const lblRowSpan = document.getElementById("lblRowSpan");
+      const lblColSpan = document.getElementById("lblColSpan");
+      if (lblRow) lblRow.textContent = `起始行 (0-${gridRows - 1})`;
+      if (lblCol) lblCol.textContent = `起始列 (0-${gridCols - 1})`;
+      if (lblRowSpan) lblRowSpan.textContent = `跨行数 (1-${gridRows})`;
+      if (lblColSpan) lblColSpan.textContent = `跨列数 (1-${gridCols})`;
       const b = (page.buttons || []).find(x => x.id === selectedId);
       if (!b) {
         document.getElementById("selectedInfo").textContent = "未选中组件";
@@ -4314,6 +4402,11 @@
       if (document.getElementById("fAgentUnit")) document.getElementById("fAgentUnit").value = b.agentUnit || "auto";
       if (document.getElementById("fAgentRate")) document.getElementById("fAgentRate").value = b.agentRate ?? 1;
       if (document.getElementById("fAgentLink")) document.getElementById("fAgentLink").checked = b.agentLink !== false;
+      if (document.getElementById("fDeviceApp")) {
+        const devSel = document.getElementById("fDeviceApp");
+        devSel.dataset.pending = b.app_package ? `${b.app_package}|${b.app_activity || ""}` : "";
+        if (b.type === "app_launcher") loadDeviceApps().then(() => { devSel.value = devSel.dataset.pending || ""; });
+      }
       chosenIcon = b.icon || "sparkles";
       chosenIconImage = b.icon_image || "";
       document.querySelectorAll(".icon-opt").forEach(x => x.classList.toggle("active", x.dataset.icon === chosenIcon));
@@ -4322,17 +4415,22 @@
       updateFieldVis();
     }
 
-    async function saveConfig(msg = "配置已保存并实时同步到设备") {
-      const res = await fetch("/api/config", {
-        method: "PUT", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(config),
-      }).then(r => r.json());
-      if (res.ok) toast(msg);
+    let _saveChain = Promise.resolve();
+    function saveConfig(msg = "配置已保存并实时同步到设备") {
+      _saveChain = _saveChain.then(async () => {
+        const res = await fetch("/api/config", {
+          method: "PUT", headers: ddHeaders({"Content-Type": "application/json"}),
+          body: JSON.stringify(config),
+        }).then(r => r.json());
+        if (res.ok) toast(msg);
+        return res;
+      }).catch(() => {});
+      return _saveChain;
     }
 
     async function testAction(action) {
       const res = await fetch("/api/action/test", {
-        method: "POST", headers: {"Content-Type": "application/json"},
+        method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
         body: JSON.stringify({ action }),
       }).then(r => r.json());
       toast(res.message || (res.ok ? "已执行" : "失败"));
@@ -4490,6 +4588,7 @@
         document.getElementById("tplModal").classList.remove("show");
         fsPreviewMode = false;
         flipClockMode = false;
+        appDrawerPreview = false;
         renderDeck();
         loadSelectedToForm();
         saveConfig(`已添加「${item.label || t.name}」(${item.colSpan}×${item.rowSpan}) 并同步`);
@@ -4527,7 +4626,7 @@
       document.getElementById("agentNewKey").value = "";
       await saveConfig(`已添加「${name}」，正在查询余额...`);
       try {
-        await fetch("/api/agents/refresh", { method: "POST" });
+        await fetch("/api/agents/refresh", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: "{}" });
         await poll();
       } catch (_) {}
       renderAgentApiManager();
@@ -4536,7 +4635,7 @@
     const triggerAgentRefresh = async () => {
       toast("正在查询所有 Agent API 余额...");
       try {
-        await fetch("/api/agents/refresh", { method: "POST" });
+        await fetch("/api/agents/refresh", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: "{}" });
         await poll();
         renderAgentApiManager();
         toast("Agent 余额已刷新");
@@ -4546,7 +4645,7 @@
     document.getElementById("btnRefreshAgentsWidget").onclick = triggerAgentRefresh;
     const triggerDemoTick = async () => {
       try {
-        await fetch("/api/agents/demo", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ action: "tick" }) });
+        await fetch("/api/agents/demo", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: JSON.stringify({ action: "tick" }) });
         await poll();
         toast("已模拟一笔 Agent 消耗，观察数字滚轮与曲线变化");
       } catch (_) {}
@@ -4568,12 +4667,14 @@
     };
     document.getElementById("apkPrevPage").onclick = () => {
       if (!config || config.deck.pages.length <= 1) return;
+      appDrawerPreview = false;
       currentPageIdx = (currentPageIdx - 1 + config.deck.pages.length) % config.deck.pages.length;
       renderDeck();
       loadSelectedToForm();
     };
     document.getElementById("apkNextPage").onclick = () => {
       if (!config || config.deck.pages.length <= 1) return;
+      appDrawerPreview = false;
       currentPageIdx = (currentPageIdx + 1) % config.deck.pages.length;
       renderDeck();
       loadSelectedToForm();
@@ -4583,16 +4684,55 @@
       renderDeck();
     };
 
+    let appDrawerPreview = false;
+    document.getElementById("apkAppsToggle").onclick = () => {
+      appDrawerPreview = !appDrawerPreview;
+      renderDeck();
+    };
+
+    function renderAppDrawerPreview() {
+      const grid = document.getElementById("bentoGrid");
+      const apps = (_deviceAppsCache || []).filter(a => (a.package || "").trim() && a.package !== "com.lx04deck.app");
+      grid.style.gridTemplateColumns = "repeat(5, minmax(0, 1fr))";
+      grid.style.gridTemplateRows = "repeat(2, minmax(0, 1fr))";
+      grid.style.gap = "8px";
+      document.getElementById("apkTopTitle").textContent = `应用列表 · ${apps.length} 个`;
+      grid.innerHTML = "";
+      if (!apps.length) {
+        grid.innerHTML = `<div class="hint" style="grid-column:1/-1;display:flex;align-items:center;justify-content:center;">设备未连接或未上报应用清单</div>`;
+        return;
+      }
+      apps.forEach(a => {
+        const el = document.createElement("div");
+        el.className = "bento-tile tile-action";
+        el.style.background = "#18181C";
+        el.style.padding = "6px";
+        const iconUrl = deviceAppIconUrl(a.package);
+        const iconHtml = iconUrl
+          ? `<img src="${iconUrl}" style="width:34px;height:34px;object-fit:contain;border-radius:8px;" onerror="this.outerHTML=svgIcon('apps',30)" alt="" />`
+          : `<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS.apps}</svg>`;
+        el.innerHTML = `${iconHtml}<div class="tile-action-label" style="font-size:10px;">${escapeHtml(a.label || a.package)}</div>`;
+        el.onclick = () => {
+          if (suppressNextClick) { suppressNextClick = false; return; }
+          toast(`正在启动设备端应用 ${a.label || a.package}...`);
+          fetch("/api/device/launch", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
+            body: JSON.stringify({ package: a.package, activity: a.activity || "" }) })
+            .then(r => r.json()).then(r => toast(r.message || (r.ok ? "已启动" : "启动失败")));
+        };
+        grid.appendChild(el);
+      });
+    }
+
     document.getElementById("btnApplyWidget").onclick = () => {
       const page = getCurrentPage();
       const b = (page.buttons || []).find(x => x.id === selectedId);
       if (!b) return;
       const pg = getPageGrid(page);
       b.type = document.getElementById("fType").value;
-      b.row = Math.max(0, Math.min(pg.rows - 1, parseInt(document.getElementById("fRow").value || "0", 10)));
-      b.col = Math.max(0, Math.min(pg.cols - 1, parseInt(document.getElementById("fCol").value || "0", 10)));
       b.rowSpan = Math.max(1, Math.min(pg.rows, parseInt(document.getElementById("fRowSpan").value || "1", 10)));
       b.colSpan = Math.max(1, Math.min(pg.cols, parseInt(document.getElementById("fColSpan").value || "1", 10)));
+      b.row = Math.max(0, Math.min(pg.rows - b.rowSpan, parseInt(document.getElementById("fRow").value || "0", 10)));
+      b.col = Math.max(0, Math.min(pg.cols - b.colSpan, parseInt(document.getElementById("fCol").value || "0", 10)));
       b.label = document.getElementById("fLabel").value.trim() || "组件";
       b.icon = chosenIcon;
       b.icon_image = chosenIconImage || "";
@@ -4611,13 +4751,19 @@
         const r = parseFloat(document.getElementById("fAgentRate").value || "1");
         b.agentRate = (!isNaN(r) && r > 0) ? r : 1;
         b.agentLink = !!document.getElementById("fAgentLink").checked;
+      } else if (b.type === "app_launcher") {
+        const raw = document.getElementById("fDeviceApp").value || "";
+        const parts = raw.split("|");
+        b.app_package = parts[0] || "";
+        b.app_activity = parts[1] || "";
+        if (b.app_package) ensureDeviceAppIcons();
       } else if (b.type === "weather_card") {
         const wc = document.getElementById("fWeatherCity").value.trim();
         if (wc) {
           config.server.weather_city = wc;
           document.getElementById("cfgWeatherCity").value = wc;
           fetch("/api/weather/city", {
-            method: "POST", headers: {"Content-Type": "application/json"},
+            method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
             body: JSON.stringify({ city: wc }),
           }).then(() => poll()).catch(() => {});
         }
@@ -4656,7 +4802,7 @@
     };
     async function runAutoLocateWeather() {
       toast("正在通过网络自动定位当前城市...");
-      const r = await fetch("/api/weather/locate", { method: "POST" }).then(x => x.json());
+      const r = await fetch("/api/weather/locate", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: "{}" }).then(x => x.json());
       if (r.ok) {
         config.server.weather_city = r.city;
         document.getElementById("fWeatherCity").value = r.city;
@@ -4674,7 +4820,7 @@
       if (!city) { toast("请输入城市名称"); return; }
       toast(`正在查询「${city}」实时天气...`);
       const r = await fetch("/api/weather/city", {
-        method: "POST", headers: {"Content-Type": "application/json"},
+        method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
         body: JSON.stringify({ city }),
       }).then(x => x.json());
       if (r.ok) {
@@ -4692,11 +4838,11 @@
     // App Binding & Quick App Launcher (Installed Start Menu/Desktop + Running + Browse)
     async function fetchRunningApps() {
       try {
-        const res = await fetch("/api/apps/running").then(r => r.json());
+        const res = await fetch("/api/apps/running", { headers: ddHeaders() }).then(r => r.json());
         if (res.ok) {
           cachedRunningApps = res.apps || [];
           const optsHtml = `<option value="">+ 从运行中软件选择</option>` +
-            cachedRunningApps.map(a => `<option value="${a.name}">${a.display} (${a.name})</option>`).join("");
+            cachedRunningApps.map(a => `<option value="${escapeHtml(a.name)}">${escapeHtml(a.display)} (${escapeHtml(a.name)})</option>`).join("");
           document.getElementById("runningAppBindSelect").innerHTML = optsHtml;
           const mSel = document.getElementById("mediaAutoAppSelect");
           if (mSel) mSel.innerHTML = optsHtml;
@@ -4707,7 +4853,7 @@
 
     async function fetchInstalledApps() {
       try {
-        const res = await fetch("/api/apps/installed").then(r => r.json());
+        const res = await fetch("/api/apps/installed", { headers: ddHeaders() }).then(r => r.json());
         if (res.ok) {
           cachedInstalledApps = res.apps || [];
           if (appPickerMode === "installed") renderAppPickerList();
@@ -4739,11 +4885,11 @@
         btn.className = "app-pick-card";
         const sub = appPickerMode === "installed" ? (a.source || "快捷方式") : (a.name || "");
         const targetPath = appPickerMode === "installed" ? a.path : a.exe;
-        btn.innerHTML = `<div class="app-pick-name">${a.display}</div><div class="app-pick-exe">${sub}</div>`;
+        btn.innerHTML = `<div class="app-pick-name">${escapeHtml(a.display)}</div><div class="app-pick-exe">${escapeHtml(sub)}</div>`;
         btn.onclick = async () => {
           toast(`正在提取「${a.display}」图标...`);
           const r = await fetch("/api/apps/extract-icon", {
-            method: "POST", headers: {"Content-Type": "application/json"},
+            method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
             body: JSON.stringify({ path: targetPath }),
           }).then(x => x.json());
           addQuickLaunchTile(a.display, targetPath, r.icon_image || "");
@@ -4751,6 +4897,81 @@
         grid.appendChild(btn);
       });
     }
+
+    let _deviceAppsCache = null;
+    const _deviceAppIconPkgs = new Set();
+
+    function deviceAppIconUrl(pkg) {
+      if (!pkg) return "";
+      const fname = (config?.device_app_icons || {})[pkg] || "";
+      return `/api/device/app-icon/${encodeURIComponent(pkg)}?v=${encodeURIComponent(fname || "0")}`;
+    }
+
+    async function ensureDeviceAppIcons() {
+      const pkgs = [];
+      (config?.deck?.pages || []).forEach(p => (p.buttons || []).forEach(b => {
+        const pkg = (b.app_package || "").trim();
+        if (pkg && !_deviceAppIconPkgs.has(pkg)) pkgs.push(pkg);
+      }));
+      // Also pull icons for every app the device reported (drawer preview / picker)
+      (_deviceAppsCache || []).forEach(a => {
+        const pkg = (a.package || "").trim();
+        if (pkg && !_deviceAppIconPkgs.has(pkg) && !pkgs.includes(pkg)) pkgs.push(pkg);
+      });
+      if (!pkgs.length) return;
+      try {
+        const r = await fetch("/api/device/apps/icons", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
+          body: JSON.stringify({ packages: pkgs }) }).then(x => x.json());
+        config.device_app_icons = config.device_app_icons || {};
+        Object.entries(r.cached || {}).forEach(([k, v]) => { _deviceAppIconPkgs.add(k); if (v) config.device_app_icons[k] = v; });
+        Object.entries(r.icons || {}).forEach(([k, v]) => { _deviceAppIconPkgs.add(k); if (v) config.device_app_icons[k] = v; });
+        if (Object.keys(r.icons || {}).length) renderDeck();
+      } catch (_) {}
+    }
+
+
+    async function loadDeviceApps(force) {
+      const sel = document.getElementById("fDeviceApp");
+      if (!sel) return [];
+      if (_deviceAppsCache && !force) return _deviceAppsCache;
+      const prevPending = sel.dataset.pending || sel.value || "";
+      let apps = [];
+      try {
+        const r = await fetch("/api/device/apps", { headers: ddHeaders() }).then(x => x.json());
+        apps = (r && r.apps) || [];
+      } catch (_) { apps = []; }
+      _deviceAppsCache = apps;
+      const cur = sel.dataset.pending || sel.value || prevPending;
+      sel.innerHTML = "";
+      const emptyOpt = document.createElement("option");
+      emptyOpt.value = "";
+      emptyOpt.textContent = "（空）打开设备应用列表抽屉";
+      sel.appendChild(emptyOpt);
+      apps.forEach(a => {
+        const opt = document.createElement("option");
+        opt.value = `${a.package}|${a.activity || ""}`;
+        opt.textContent = `${a.label || a.package}  (${a.package})`;
+        sel.appendChild(opt);
+      });
+      if (cur) {
+        const exists = Array.from(sel.options).some(o => o.value === cur);
+        if (!exists) {
+          const opt = document.createElement("option");
+          opt.value = cur;
+          const p = cur.split("|");
+          opt.textContent = `${p[0]} (设备端未上线或应用未安装)`;
+          sel.appendChild(opt);
+        }
+        sel.value = cur;
+      }
+      return apps;
+    }
+
+    document.getElementById("btnRefreshDeviceApps").onclick = async () => {
+      _deviceAppsCache = null;
+      const apps = await loadDeviceApps(true);
+      toast(`已刷新设备端应用：${apps.length} 个`);
+    };
 
     function openAppLauncherModal() {
       document.getElementById("appLauncherModal").classList.add("show");
@@ -4810,7 +5031,7 @@
     document.getElementById("appSearchInput").oninput = renderAppPickerList;
     document.getElementById("btnBrowseExeToAdd").onclick = async () => {
       toast("请在弹出的文件窗口中选择软件...");
-      const r = await fetch("/api/apps/pick", { method: "POST" }).then(x => x.json());
+      const r = await fetch("/api/apps/pick", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: "{}" }).then(x => x.json());
       if (r.ok) {
         addQuickLaunchTile(r.name, r.path, r.icon_image || "");
       } else if (!r.cancelled) {
@@ -4841,7 +5062,7 @@
 
     document.getElementById("btnPickExeForWidget").onclick = async () => {
       toast("请在文件窗口中选择软件...");
-      const r = await fetch("/api/apps/pick", { method: "POST" }).then(x => x.json());
+      const r = await fetch("/api/apps/pick", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: "{}" }).then(x => x.json());
       if (!r.ok) return;
       document.getElementById("fType").value = "action";
       document.getElementById("fActionKind").value = "launch";
@@ -4863,7 +5084,7 @@
       const reader = new FileReader();
       reader.onload = async () => {
         const r = await fetch("/api/icons/upload", {
-          method: "POST", headers: {"Content-Type": "application/json"},
+          method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
           body: JSON.stringify({ data_url: reader.result }),
         }).then(x => x.json());
         if (r.ok) {
@@ -4894,15 +5115,15 @@
 
     async function refreshAdb() {
       const [devRes, stRes] = await Promise.all([
-        fetch("/api/adb/devices").then(r => r.json()),
-        fetch("/api/scrcpy/status").then(r => r.json()),
+        fetch("/api/adb/devices", { headers: ddHeaders() }).then(r => r.json()),
+        fetch("/api/scrcpy/status", { headers: ddHeaders() }).then(r => r.json()),
       ]);
       document.getElementById("btnStopScrcpy").style.display = stRes.running ? "inline-flex" : "none";
       const hint = document.getElementById("adbStatusHint");
       const list = document.getElementById("deviceList");
       list.innerHTML = "";
       if (!devRes.ok) {
-        hint.textContent = "ADB 状态异常：" + (devRes.error || "未找到 adb.exe");
+        hint.textContent = "ADB 状态异常：" + (devRes.error || "未找到 adb");
         return;
       }
       hint.textContent = `ADB 就绪 · 发现 ${devRes.devices.length} 台设备` + (stRes.running ? ` · 正在投屏 (${stRes.mode || stRes.serial})` : "");
@@ -4916,10 +5137,10 @@
         div.className = "device-card";
         div.innerHTML = `
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <div><b>${d.model}</b> <span class="hint">(${d.serial})</span></div>
+            <div><b>${escapeHtml(d.model)}</b> <span class="hint">(${escapeHtml(d.serial)})</span></div>
             <div style="display:flex;gap:6px;">
               <span class="tag ${d.transport === 'wifi' ? 'wifi' : ''}">${d.transport === 'wifi' ? 'Wi-Fi 无线' : 'USB 有线'}</span>
-              <span class="tag">${d.state}</span>
+              <span class="tag">${escapeHtml(d.state)}</span>
             </div>
           </div>
           <div class="btn-group">
@@ -4927,13 +5148,14 @@
             <button class="btn success" data-act="launch">🚀 启动 DroidDeck</button>
             ${d.transport === 'usb' ? `<button class="btn" data-act="wifi">开启无线投屏</button>` : `<button class="btn" data-act="disconnect">断开无线</button>`}
             ${d.transport === 'usb' ? `<button class="btn" data-act="reverse">建立 USB 面板通道</button>` : ""}
+            <button class="btn" data-act="helper">启动守护脚本</button>
             <button class="btn" data-act="apk">一键安装 APK</button>
           </div>
         `;
         div.querySelector('[data-act="scrcpy"]').onclick = async () => {
           toast("正在启动投屏...");
           const r = await fetch("/api/scrcpy/start", {
-            method: "POST", headers: {"Content-Type": "application/json"},
+            method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
             body: JSON.stringify({ serial: d.serial }),
           }).then(x => x.json());
           toast(r.message);
@@ -4942,7 +5164,7 @@
         div.querySelector('[data-act="launch"]').onclick = async () => {
           toast("正在唤醒并启动设备端 DroidDeck...");
           const r = await fetch("/api/adb/launch-app", {
-            method: "POST", headers: {"Content-Type": "application/json"},
+            method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
             body: JSON.stringify({ serial: d.serial }),
           }).then(x => x.json());
           toast(r.message);
@@ -4951,7 +5173,7 @@
         if (wBtn) wBtn.onclick = async () => {
           toast("正在开启无线 ADB...");
           const r = await fetch("/api/adb/wifi-enable", {
-            method: "POST", headers: {"Content-Type": "application/json"},
+            method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
             body: JSON.stringify({ serial: d.serial }),
           }).then(x => x.json());
           toast(r.message);
@@ -4961,7 +5183,7 @@
         const dBtn = div.querySelector('[data-act="disconnect"]');
         if (dBtn) dBtn.onclick = async () => {
           const r = await fetch("/api/adb/wifi-disconnect", {
-            method: "POST", headers: {"Content-Type": "application/json"},
+            method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
             body: JSON.stringify({ serial: d.serial }),
           }).then(x => x.json());
           toast(r.message || "已断开");
@@ -4970,15 +5192,24 @@
         const rBtn = div.querySelector('[data-act="reverse"]');
         if (rBtn) rBtn.onclick = async () => {
           const r = await fetch("/api/adb/usb-reverse", {
-            method: "POST", headers: {"Content-Type": "application/json"},
+            method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
             body: JSON.stringify({ serial: d.serial }),
           }).then(x => x.json());
           toast(r.message);
         };
+        const hBtn = div.querySelector('[data-act="helper"]');
+        if (hBtn) hBtn.onclick = async () => {
+          toast("正在检查并启动守护脚本...");
+          const r = await fetch("/api/device/helper", {
+            method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
+            body: JSON.stringify({ serial: d.serial }),
+          }).then(x => x.json());
+          toast(r.message || (r.ok ? "守护脚本已运行" : "启动失败"));
+        };
         div.querySelector('[data-act="apk"]').onclick = async () => {
           toast("正在推装 DroidDeck.apk...");
           const r = await fetch("/api/adb/install-apk", {
-            method: "POST", headers: {"Content-Type": "application/json"},
+            method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
             body: JSON.stringify({ serial: d.serial }),
           }).then(x => x.json());
           toast(r.message);
@@ -4991,7 +5222,7 @@
     document.getElementById("btnQuickLaunchApp").onclick = async () => {
       toast("正在唤醒并启动设备端 DroidDeck...");
       const r = await fetch("/api/adb/launch-app", {
-        method: "POST", headers: {"Content-Type": "application/json"},
+        method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
         body: JSON.stringify({}),
       }).then(x => x.json());
       toast(r.message);
@@ -5007,21 +5238,68 @@
       const serial = lastAdbDevices[0].serial;
       toast(`正在向 ${serial} 推装最新 DroidDeck.apk...`);
       const r = await fetch("/api/adb/install-apk", {
-        method: "POST", headers: {"Content-Type": "application/json"},
+        method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
         body: JSON.stringify({ serial }),
       }).then(x => x.json());
       toast(r.message);
     };
     document.getElementById("btnStopScrcpy").onclick = async () => {
-      const r = await fetch("/api/scrcpy/stop", { method: "POST" }).then(x => x.json());
+      const r = await fetch("/api/scrcpy/stop", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: "{}" }).then(x => x.json());
       toast(r.message);
       refreshAdb();
     };
+    async function refreshHomeStatus() {
+      const hint = document.getElementById("homeStatusHint");
+      if (!hint) return;
+      try {
+        const r = await fetch("/api/device/home", { headers: ddHeaders() }).then(x => x.json());
+        if (r.ok) {
+          hint.textContent = r.is_droiddeck ? "当前桌面: DroidDeck ✅" : `当前桌面: ${r.home}`;
+          document.getElementById("btnRestoreHome").style.display = r.is_droiddeck ? "inline-flex" : "none";
+          document.getElementById("btnSetAsHome").style.display = r.is_droiddeck ? "none" : "inline-flex";
+        } else {
+          hint.textContent = "当前桌面: 查询失败（设备离线？）";
+        }
+      } catch (_) {
+        hint.textContent = "当前桌面: 查询失败";
+      }
+    }
+    const trustLanCb = document.getElementById("cfgTrustLan");
+    if (trustLanCb) trustLanCb.onchange = async () => {
+      config.server.trust_lan = trustLanCb.checked;
+      await saveConfig(trustLanCb.checked ? "已开启局域网免令牌直连（仅限私有网段）" : "已关闭局域网免令牌直连");
+    };
+    const reqTokCb = document.getElementById("cfgRequireToken");
+    if (reqTokCb) reqTokCb.onchange = async () => {
+      config.server.require_token = reqTokCb.checked;
+      await saveConfig(reqTokCb.checked ? "已开启令牌校验" : "⚠ 已关闭令牌校验：任何来源都可连接本机");
+    };
+
+    const kioskCb = document.getElementById("cfgKioskMode");
+    kioskCb.onchange = async () => {
+      config.server.kiosk_mode = kioskCb.checked;
+      await saveConfig(kioskCb.checked ? "已开启锁定模式：设备端显示「退出」按钮需确认后才能离开" : "已关闭锁定模式");
+    };
+
+    document.getElementById("btnSetAsHome").onclick = async () => {
+      const r = await fetch("/api/device/home", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
+        body: JSON.stringify({ enabled: true }) }).then(x => x.json());
+      toast(r.message || (r.ok ? "已设为系统桌面" : "设置失败"));
+      refreshHomeStatus();
+    };
+    document.getElementById("btnRestoreHome").onclick = async () => {
+      const r = await fetch("/api/device/home", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
+        body: JSON.stringify({ enabled: false }) }).then(x => x.json());
+      toast(r.message || (r.ok ? "已恢复系统桌面" : "恢复失败"));
+      refreshHomeStatus();
+    };
+    refreshHomeStatus();
+
     document.getElementById("btnWifiConnect").onclick = async () => {
       const ip = document.getElementById("wifiIpInput").value.trim();
       const port = parseInt(document.getElementById("wifiPortInput").value || "5555", 10);
       const r = await fetch("/api/adb/wifi-connect", {
-        method: "POST", headers: {"Content-Type": "application/json"},
+        method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
         body: JSON.stringify({ ip, port }),
       }).then(x => x.json());
       toast(r.message);
@@ -5051,11 +5329,23 @@
     };
     document.getElementById("cfgAutoStart").onchange = async (ev) => {
       const r = await fetch("/api/autostart", {
-        method: "POST", headers: {"Content-Type": "application/json"},
+        method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
         body: JSON.stringify({ enabled: ev.target.checked }),
       }).then(x => x.json());
       ev.target.checked = !!r.enabled;
       toast(r.message || (r.ok ? "开机自启状态已更新" : "设置失败"));
+    };
+    document.getElementById("cfgKeepOn").onchange = async (ev) => {
+      config.deck.keep_screen_on = ev.target.checked;
+      await saveConfig(ev.target.checked ? "已开启运行面板时保持屏幕常亮" : "已关闭屏幕常亮");
+    };
+    document.getElementById("cfgAutoSwitch").onchange = async (ev) => {
+      config.server.auto_switch_pages = ev.target.checked;
+      await saveConfig(ev.target.checked ? "已开启智能自动切页" : "已关闭智能自动切页");
+    };
+    document.getElementById("cfgAutoWakeDevice").onchange = async (ev) => {
+      config.server.auto_wake_device = ev.target.checked;
+      await saveConfig(ev.target.checked ? "已开启电脑启动时自动唤醒设备" : "已关闭自动唤醒设备");
     };
     function syncNotifFieldsToConfig() {
       config.server.notifications_enabled = document.getElementById("cfgNotifEnabled").checked;
@@ -5074,12 +5364,36 @@
       syncNotifFieldsToConfig();
       await saveConfig("系统设置、开机自动唤醒、通知推送与天气城市已生效");
     };
+    (() => {
+      const copyBtn = document.getElementById("btnCopyToken");
+      if (copyBtn) copyBtn.onclick = async () => {
+        const el = document.getElementById("cfgToken");
+        try {
+          await navigator.clipboard.writeText(el.value || "");
+          toast("配对令牌已复制");
+        } catch (e) {
+          el.select();
+          document.execCommand("copy");
+          toast("配对令牌已复制");
+        }
+      };
+      const regenBtn = document.getElementById("btnRegenToken");
+      if (regenBtn) regenBtn.onclick = async () => {
+        const bytes = new Uint8Array(24);
+        crypto.getRandomValues(bytes);
+        const token = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+        config.server.token = token;
+        await saveConfig("已重新生成配对令牌，请重新在音箱端填写");
+        document.getElementById("cfgToken").value = token;
+        window.__DD_TOKEN__ = token;
+      };
+    })();
     document.getElementById("btnTestWakeDevice").onclick = async () => {
       toast("正在通过 ADB 唤醒设备并打开 DroidDeck...");
       try {
         const res = await fetch("/api/adb/launch-app", {
           method: "POST",
-          headers: {"Content-Type": "application/json"},
+          headers: ddHeaders({"Content-Type": "application/json"}),
           body: JSON.stringify({ serial: "" })
         }).then(r => r.json());
         toast(res.message || (res.ok ? "已唤醒设备并启动 DroidDeck" : "唤醒失败，请检查 USB 或无线 ADB"));
@@ -5172,7 +5486,7 @@
 
     document.getElementById("btnTestNotif").onclick = async () => {
       try {
-        const res = await fetch("/api/notifications/test", { method: "POST" }).then(r => r.json());
+        const res = await fetch("/api/notifications/test", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}), body: "{}" }).then(r => r.json());
         if (res.notification) {
           _lastPreviewNotifId = res.notification.id || "";
           showPreviewNotification(res.notification);
@@ -5184,18 +5498,59 @@
       }
     };
 
-    function escapeHtml(s) {
-      return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    function ddHeaders(extra) {
+      const h = Object.assign({}, extra || {});
+      if (window.__DD_TOKEN__) h["X-DroidDeck-Token"] = window.__DD_TOKEN__;
+      return h;
     }
 
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+
+    function applyCapability(id, ok, reason) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.disabled = !ok;
+      el.classList.toggle("cap-disabled", !ok);
+      if (!ok) el.title = reason || "当前会话不可用";
+    }
+
+    function applyCapabilities(info) {
+      const caps = (info && info.capabilities) || {};
+      const session = (info && info.session) || caps.session || "";
+      const pill = document.getElementById("sessionPill");
+      if (pill && session) {
+        pill.style.display = "";
+        pill.textContent = { wayland: "Wayland", x11: "X11", windows: "Windows", headless: "无头模式" }[session] || session;
+        pill.className = "pill" + (session === "headless" ? " headless" : "");
+      }
+      const banner = document.getElementById("headlessBanner");
+      if (banner) banner.style.display = session === "headless" ? "" : "none";
+      const inputOk = caps.input !== false;
+      const windowsOk = caps.windows !== false;
+      const notifOk = caps.notifications !== false;
+      applyCapability("btnTestWidget", inputOk, "无头模式或无输入会话下不可用");
+      applyCapability("btnTestNotif", notifOk, "当前会话没有桌面通知总线");
+      applyCapability("cfgNotifEnabled", notifOk, "当前会话没有桌面通知总线");
+      applyCapability("cfgAutoSwitch", windowsOk, "当前会话无法检测前台窗口");
+      applyCapability("pageBindApps", windowsOk, "当前会话无法检测前台窗口");
+      applyCapability("runningAppBindSelect", windowsOk, "当前会话无法列出运行中的窗口");
+      applyCapability("btnSaveBindApps", windowsOk, "当前会话无法检测前台窗口");
+      applyCapability("mediaAutoAppSelect", windowsOk, "当前会话无法列出运行中的窗口");
+    }
+
+    let _polling = false;
     async function poll() {
-      if (draggingVol || draggingWidget || dragPageIdx !== null) return;
+      if (_polling || draggingVol || draggingWidget || dragPageIdx !== null) return;
+      _polling = true;
       try {
+        const h = { headers: ddHeaders() };
         const [info, m, fg, nr] = await Promise.all([
-          fetch("/api/info").then(r => r.json()),
-          fetch("/api/metrics").then(r => r.json()),
-          fetch("/api/apps/foreground").then(r => r.json()).catch(() => ({ app: "" })),
-          fetch("/api/notifications/recent").then(r => r.json()).catch(() => ({ recent: [] })),
+          fetch("/api/info", h).then(r => r.json()),
+          fetch("/api/metrics", h).then(r => r.json()),
+          fetch("/api/apps/foreground", h).then(r => r.json()).catch(() => ({ app: "" })),
+          fetch("/api/notifications/recent", h).then(r => r.json()).catch(() => ({ recent: [] })),
         ]);
         if (nr && Array.isArray(nr.recent)) {
           renderRecentNotifications(nr.recent);
@@ -5206,6 +5561,7 @@
           }
         }
         metrics = m;
+        applyCapabilities(info);
         document.getElementById("lanPill").innerHTML = `局域网 <b>${info.ip}:${info.port}</b>`;
         const clients = info.clients || [];
         const cnt = clients.length;
@@ -5225,7 +5581,11 @@
             if (c.model && !String(c.device || "").includes(c.model)) tags.push(escapeHtml(c.model));
             if (c.android) tags.push(escapeHtml(c.android));
             if (c.screen) tags.push(escapeHtml(c.screen));
-            if (c.remote) tags.push(escapeHtml(c.remote));
+            if (c.remote) {
+              const isUsb = c.remote === "127.0.0.1" || c.remote === "::1";
+              tags.push(isUsb ? "USB 有线" : "局域网");
+              tags.push(escapeHtml(c.remote));
+            }
             return `
               <div class="client-row">
                 <div class="client-row-main">
@@ -5238,14 +5598,19 @@
           }).join("");
         }
         const fgEl = document.getElementById("fgAppBadge");
-        if (fgEl) fgEl.innerHTML = `当前前台: <b>${fg.app || "桌面"}</b>`;
+        if (fgEl) fgEl.innerHTML = `当前前台: <b>${escapeHtml(fg.app || "桌面")}</b>`;
         renderAgentApiManager();
         renderDeck();
-      } catch (e) {}
+      } catch (e) {} finally {
+        _polling = false;
+      }
     }
 
     async function boot() {
-      config = await fetch("/api/config").then(r => r.json());
+      const urlTok = new URLSearchParams(location.search).get("token");
+      if (urlTok) window.__DD_TOKEN__ = urlTok;
+      config = await fetch("/api/config", { headers: ddHeaders() }).then(r => r.json());
+      window.__DD_TOKEN__ = config.server?.token || window.__DD_TOKEN__ || "";
       selectedId = config.deck.pages?.[0]?.buttons?.[0]?.id || null;
       setDisplayModeUI(config.scrcpy.display_mode || "mirror");
       document.getElementById("sResolution").value = config.scrcpy.resolution || "1920x1080/240";
@@ -5257,25 +5622,35 @@
       document.getElementById("sCustomDir").value = config.scrcpy.custom_dir || "";
       document.getElementById("wifiIpInput").value = config.scrcpy.last_wifi_ip || "";
       document.getElementById("cfgDeviceName").value = config.server.device_name || "我的电脑";
+      const tokEl = document.getElementById("cfgToken");
+      if (tokEl) tokEl.value = config.server.token || "";
+      const trustLanEl = document.getElementById("cfgTrustLan");
+      if (trustLanEl) trustLanEl.checked = config.server.trust_lan !== false;
+      const reqTokEl = document.getElementById("cfgRequireToken");
+      if (reqTokEl) reqTokEl.checked = config.server.require_token !== false;
       document.getElementById("cfgLyricOffset").value = String(config.server.lyric_offset ?? 0.55);
       document.getElementById("cfgWeatherCity").value = config.server.weather_city || "北京";
       document.getElementById("cfgKeepOn").checked = config.deck.keep_screen_on !== false;
       document.getElementById("cfgAutoSwitch").checked = config.server.auto_switch_pages !== false;
       document.getElementById("cfgAutoWakeDevice").checked = !!config.server.auto_wake_device;
+      const kioskEl = document.getElementById("cfgKioskMode");
+      if (kioskEl) kioskEl.checked = !!config.server.kiosk_mode;
       document.getElementById("cfgNotifEnabled").checked = config.server.notifications_enabled !== false;
       document.getElementById("cfgNotifPrivacy").checked = !!config.server.notification_privacy;
       document.getElementById("cfgNotifDuration").value = String(config.server.notification_duration ?? 6);
       document.getElementById("cfgNotifIgnore").value = config.server.notification_ignore_apps || "";
       const ma = config.server.media_auto_apps;
       document.getElementById("cfgMediaAutoApps").value = Array.isArray(ma) ? ma.join(", ") : (ma || "");
-      fetch("/api/autostart").then(r => r.json()).then(a => {
+      fetch("/api/autostart", { headers: ddHeaders() }).then(r => r.json()).then(a => {
         document.getElementById("cfgAutoStart").checked = !!a.enabled;
       }).catch(() => {});
 
       await poll();
       fetchRunningApps();
       loadSelectedToForm();
+      ensureDeviceAppIcons();
       setInterval(poll, 1200);
+      setInterval(ensureDeviceAppIcons, 30000);
     }
     boot();
   </script>
