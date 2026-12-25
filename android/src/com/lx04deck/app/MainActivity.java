@@ -2,13 +2,18 @@ package com.lx04deck.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.ResolveInfo;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.Canvas;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.BatteryManager;
 import android.os.Build;
@@ -34,12 +39,15 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -51,27 +59,44 @@ public class MainActivity extends Activity {
     private static final String KEY_HOST = "host";
     private static final String KEY_PORT = "port";
     private static final String KEY_FS_STYLE = "fs_style";
+    private static final String KEY_TOKEN = "token";
     private static final String[] FS_STYLE_NAMES = new String[]{"黑胶", "全屏歌词", "海报", "影院视频"};
+
+    /** Per-host token memory: {"host:port": "token", ...} stored in a separate pref file. */
+    private static final String TOKEN_PREF_NAME = "lx04deck_tokens";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
+    private SharedPreferences tokenPrefs;
 
     private LinearLayout rootLayout;
     private LinearLayout topBar;
     private View backPill;
+    private View exitPill;
     private TextView statusDot;
     private TextView titleView;
     private TextView feedbackView;
     private FrameLayout gridHost;
 
     private SimpleWebSocket ws;
+    private int wsGen = 0;   // guards callbacks from an older socket
+    private static MainActivity activeInstance = null;
+    private boolean replacedByNewInstance = false;
+    /** Persistent per-device tag so the server deduplicates stale connections across tasks/restarts. */
+    private String instanceTag = java.util.UUID.randomUUID().toString().substring(0, 8);
     private String currentHost = "";
     private int currentPort = 18191;
+    private String currentToken = "";
     private String serverName = "未连接";
     private boolean connected = false;
     private boolean nightMode = false;
     private boolean fullscreenMediaMode = false;
     private boolean flipClockMode = false;
+    private boolean appDrawerMode = false;
+    private boolean kioskMode = false;
+    /** True while the user is intentionally leaving via the 退出 button: suppress re-front. */
+    private volatile boolean userExit = false;
+    private final Runnable reFrontCheck = this::checkReFront;
     private final List<Integer> folderStack = new ArrayList<>();
     private int fullscreenStyle = 0; // 0=Vinyl, 1=Apple Music 4-Line Lyrics, 2=Poster Quote, 3=Cinema Video
     private int activeFullscreenStyle = 0;
@@ -94,6 +119,7 @@ public class MainActivity extends Activity {
     private final List<OverviewBinding> overviewBindings = new ArrayList<>();
     private final List<MonitorBinding> monitorBindings = new ArrayList<>();
     private final List<MediaBinding> mediaBindings = new ArrayList<>();
+    private final List<TextView> mediaSourcePills = new ArrayList<>();
     private final List<WeatherBinding> weatherBindings = new ArrayList<>();
     private final List<PomoBinding> pomoBindings = new ArrayList<>();
     private final List<RingCardBinding> ringBindings = new ArrayList<>();
@@ -128,9 +154,21 @@ public class MainActivity extends Activity {
     private String currentCoverId = "";
     private final Map<String, Bitmap> customIcons = new HashMap<>();
 
+    // Local Android app launcher (PackageManager)
+    private static class DeviceApp {
+        String pkg = "";
+        String activity = "";
+        String label = "";
+        boolean bundledIcon = false;   // use APK-bundled icon (hidden entries)
+    }
+    private final List<DeviceApp> localApps = new ArrayList<>();
+    private final Map<String, Bitmap> localAppIcons = new HashMap<>();
+    private long localAppsTs = 0L;
+
     private static class MediaBinding {
         LinearLayout card;
         TextView appView;
+        TextView sourcePill;
         TextView titleView;
         TextView artistView;
         TextView lyricPrevView;
@@ -146,6 +184,7 @@ public class MainActivity extends Activity {
         View progFill;
         boolean isFullscreen = false;
         int style = 0;
+        int lastTint = 0;
         String lastLyric = "";
         String lastCoverId = "";
         boolean lastPlaying = false;
@@ -182,6 +221,7 @@ public class MainActivity extends Activity {
     private static class WeatherBinding {
         BentoWidgets.WeatherBackdropView backdrop;
         BentoWidgets.PixelTempView pixelTempView;
+        BentoWidgets.VectorIconView statusIconView;
         TextView statusView;
         LinearLayout daysContainer;
         boolean showDays;
@@ -226,14 +266,41 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (activeInstance != null && activeInstance != this) {
+            MainActivity old = activeInstance;
+            old.replacedByNewInstance = true;
+            old.userExit = true;
+            old.wsGen++;
+            try { if (old.ws != null) old.ws.close(); } catch (Exception ignored) {}
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 21) old.finishAndRemoveTask();
+                else old.finish();
+            } catch (Exception ignored) {}
+        }
+        activeInstance = this;
         prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE);
+        tokenPrefs = getSharedPreferences(TOKEN_PREF_NAME, MODE_PRIVATE);
+        String savedTag = prefs.getString("instance_id", "");
+        if (savedTag == null || savedTag.isEmpty()) {
+            savedTag = java.util.UUID.randomUUID().toString().substring(0, 8);
+            prefs.edit().putString("instance_id", savedTag).apply();
+        }
+        instanceTag = savedTag;
         currentHost = prefs.getString(KEY_HOST, "");
         currentPort = prefs.getInt(KEY_PORT, 18191);
+        currentToken = tokenForHost(currentHost, currentPort);
         fullscreenStyle = prefs.getInt(KEY_FS_STYLE, 0) % FS_STYLE_NAMES.length;
+        kioskMode = prefs.getBoolean(KEY_KIOSK_MODE, false);
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         applyImmersiveMode();
         buildRootUi();
+
+        // Restore the last server-pushed dashboard so offline/cold-start shows the real
+        // pages instead of a separate offline UI.
+        restorePersistedConfig();
+        ensureMicoMediaController();
+        ui.postDelayed(localClockTick, Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L)));
 
         if (!currentHost.isEmpty()) {
             connectToHost(currentHost, currentPort);
@@ -242,17 +309,352 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final String KEY_DECK_JSON = "deck_json";
+    private static final String KEY_SERVER_NAME = "server_name";
+    private static final String KEY_KIOSK_MODE = "kiosk_mode";
+    private static final String KEY_WEATHER_JSON = "weather_json";
+    private static final String KEY_AGENTS_JSON = "agents_json";
+    private static final String KEY_VOLUME = "last_volume";
+    private String lastPersistedWeather = "";
+    private String lastPersistedAgents = "";
+    private int lastPersistedVolume = -1;
+
+    private static final int LOCAL_POMO_TOTAL_SEC = 25 * 60;
+    private int localPomoRemainSec = LOCAL_POMO_TOTAL_SEC;
+    private boolean localPomoRunning = false;
+    private boolean localPomoDone = false;
+    private int localPreMuteVol = -1;
+    private boolean localMediaActiveOnce = false;
+    private Boolean localOptimisticPlaying = null;
+    private boolean lastPcPlayingState = false;
+    private boolean lastLocalPlayingState = false;
+    /** "auto" | "pc" | "local" — always yields to the latest playback start/stop transition. */
+    private String mediaSourceMode = "auto";
+    private android.media.browse.MediaBrowser micoBrowser = null;
+    private android.media.session.MediaController micoController = null;
+    private boolean micoBrowserConnecting = false;
+
+    private final Runnable localClockTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!connected) {
+                String t = localTimeStr();
+                String d = localDateStr();
+                for (ClockBinding c : clockBindings) {
+                    if (c.timeView != null) c.timeView.setText(t);
+                    if (c.dateView != null) c.dateView.setText(d);
+                }
+                if (flipHourView != null && flipMinView != null) {
+                    String[] parts = t.split(":");
+                    if (parts.length >= 2) {
+                        flipHourView.setText(parts[0]);
+                        flipMinView.setText(parts[1]);
+                    }
+                    if (flipMetaView != null) {
+                        DeckModels.WeatherState w = latestMetrics.weather;
+                        String wPart = (w != null && w.ok && w.city != null && !w.city.isEmpty())
+                                ? ("  ·  " + w.city + " " + w.temp + "° " + w.desc) : "";
+                        flipMetaView.setText(d + wPart);
+                    }
+                }
+                refreshOfflineMediaUi(null);
+            }
+            long nextDelay = connected ? 15000L : Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L));
+            ui.postDelayed(this, nextDelay);
+        }
+    };
+
+    private final Runnable localPomoTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!localPomoRunning) return;
+            if (connected) {
+                localPomoRunning = false;
+                return;
+            }
+            if (localPomoRemainSec > 0) {
+                localPomoRemainSec--;
+                if (localPomoRemainSec == 0) {
+                    localPomoRunning = false;
+                    localPomoDone = true;
+                }
+            }
+            renderLocalPomodoro();
+            if (localPomoRunning) ui.postDelayed(this, 1000);
+        }
+    };
+
+    private String localTimeStr() {
+        return new java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                .format(new java.util.Date());
+    }
+
+    private String localDateStr() {
+        return new java.text.SimpleDateFormat("M月d日EEEE", java.util.Locale.SIMPLIFIED_CHINESE)
+                .format(new java.util.Date());
+    }
+
+    private void renderLocalPomodoro() {
+        int m = localPomoRemainSec / 60;
+        int s = localPomoRemainSec % 60;
+        String text = String.format(java.util.Locale.US, "%02d:%02d", m, s);
+        int progress = Math.round(((LOCAL_POMO_TOTAL_SEC - localPomoRemainSec) * 100f) / LOCAL_POMO_TOTAL_SEC);
+        for (PomoBinding pb : pomoBindings) {
+            pb.timeView.setText(text);
+            pb.barView.setPercent(progress);
+            if (localPomoDone) pb.statusView.setText("专注完成! 点击再来一轮");
+            else if (localPomoRunning) pb.statusView.setText("专注中 · 本地计时");
+            else if (localPomoRemainSec < LOCAL_POMO_TOTAL_SEC) pb.statusView.setText("已暂停 · 点击继续");
+            else pb.statusView.setText("点击开始 25 分钟");
+        }
+    }
+
+    private void persistKioskMode(boolean enabled) {
+        try {
+            prefs.edit().putBoolean(KEY_KIOSK_MODE, enabled).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Cache the server's deck config so offline/cold start renders the same pages. */
+    private void persistDeckConfig(org.json.JSONObject deck) {
+        try {
+            prefs.edit()
+                    .putString(KEY_DECK_JSON, deck.toString())
+                    .putString(KEY_SERVER_NAME, serverName)
+                    .putBoolean(KEY_KIOSK_MODE, kioskMode)
+                    .apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void persistLiveSnapshot(org.json.JSONObject metricsObj) {
+        if (metricsObj == null) return;
+        try {
+            android.content.SharedPreferences.Editor ed = null;
+            org.json.JSONObject wObj = metricsObj.optJSONObject("weather");
+            if (wObj != null && wObj.optBoolean("ok", false)) {
+                String wStr = wObj.toString();
+                if (!wStr.equals(lastPersistedWeather)) {
+                    lastPersistedWeather = wStr;
+                    ed = prefs.edit().putString(KEY_WEATHER_JSON, wStr);
+                }
+            }
+            org.json.JSONObject aObj = metricsObj.optJSONObject("agents");
+            if (aObj != null) {
+                String aStr = aObj.toString();
+                if (!aStr.equals(lastPersistedAgents)) {
+                    lastPersistedAgents = aStr;
+                    if (ed == null) ed = prefs.edit();
+                    ed.putString(KEY_AGENTS_JSON, aStr);
+                }
+            }
+            if (latestMetrics != null && latestMetrics.volume != lastPersistedVolume) {
+                lastPersistedVolume = latestMetrics.volume;
+                if (ed == null) ed = prefs.edit();
+                ed.putInt(KEY_VOLUME, latestMetrics.volume);
+            }
+            if (ed != null) ed.apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void restorePersistedConfig() {
+        try {
+            kioskMode = prefs.getBoolean(KEY_KIOSK_MODE, kioskMode);
+            String wStr = prefs.getString(KEY_WEATHER_JSON, "");
+            if (!wStr.isEmpty()) {
+                lastPersistedWeather = wStr;
+                latestMetrics.weather = DeckModels.WeatherState.fromJson(new org.json.JSONObject(wStr));
+            }
+            String aStr = prefs.getString(KEY_AGENTS_JSON, "");
+            if (!aStr.isEmpty()) {
+                lastPersistedAgents = aStr;
+                latestMetrics.agents = DeckModels.AgentState.fromJson(new org.json.JSONObject(aStr));
+            }
+            if (prefs.contains(KEY_VOLUME)) {
+                latestMetrics.volume = prefs.getInt(KEY_VOLUME, latestMetrics.volume);
+                lastPersistedVolume = latestMetrics.volume;
+            }
+            String json = prefs.getString(KEY_DECK_JSON, "");
+            if (json.isEmpty()) return;
+            org.json.JSONObject deck = new org.json.JSONObject(json);
+            deckConfig = DeckModels.DeckConfig.fromJson(deck);
+            serverName = prefs.getString(KEY_SERVER_NAME, serverName);
+            applyKeepScreenOn();
+            renderCurrentView();   // draw the cached dashboard immediately
+            refreshLiveMetrics();
+        } catch (Exception e) {
+            android.util.Log.i("DroidDeckRestore", "failed: " + e);
+        }
+    }
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) applyImmersiveMode();
+        if (hasFocus) {
+            if (userExit || isFinishing() || isDestroyed()) return;
+            userExit = false;
+            try {
+                java.io.File guardFile = new java.io.File("/data/local/tmp/droiddeck_guard");
+                java.io.FileWriter fw = new java.io.FileWriter(guardFile, false);
+                fw.write("1");
+                fw.close();
+                android.util.Log.i("DroidDeckGuard", "wrote 1 (focus)");
+            } catch (Exception ignored) {
+            }
+            ui.removeCallbacks(reFrontCheck);
+            applyImmersiveMode();
+            if (isDefaultHomeApp() && !userExit) {
+                try {
+                    startService(new Intent(this, HomeGuardService.class));
+                } catch (Exception ignored) {
+                }
+            }
+        } else if (isDefaultHomeApp() && !userExit) {
+            // Home-gesture/other-launcher took the foreground. As the default Home app,
+            // reclaim the screen unless the user deliberately exited or launched a 3rd-party app.
+            try {
+                startService(new Intent(this, HomeGuardService.class));
+            } catch (Exception ignored) {
+            }
+            ui.removeCallbacks(reFrontCheck);
+            ui.postDelayed(reFrontCheck, 700);
+        }
+    }
+
+    private void stopHomeGuard() {
+        try {
+            stopService(new Intent(this, HomeGuardService.class));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isDefaultHomeApp() {
+        try {
+            android.content.Intent home = new android.content.Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            android.content.pm.ResolveInfo ri = getPackageManager()
+                    .resolveActivity(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+            return ri != null && getPackageName().equals(ri.activityInfo != null ? ri.activityInfo.packageName : null);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void checkReFront() {
+        if (userExit || isFinishing() || !kioskDefaultBehaviorEnabled()) return;
+        // Re-front ourselves: we are the default Home; MicoLauncher must not win the screen.
+        try {
+            Intent self = new Intent(this, MainActivity.class);
+            self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            startActivity(self);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Re-front is active whenever DroidDeck is the chosen Home app (independent of kiosk flag:
+     *  losing the screen to MicoLauncher while being the Home app is always a bug). */
+    private boolean kioskDefaultBehaviorEnabled() {
+        return isDefaultHomeApp();
+    }
+
+    /** Kiosk exit: confirm, then leave the app (system falls back to the other launcher). */
+    private void exitKioskConfirm() {
+        new AlertDialog.Builder(this)
+                .setTitle("退出 DroidDeck")
+                .setMessage("退出后将回到系统桌面（MicoLauncher）。确认退出？")
+                .setPositiveButton("退出", (d, w) -> {
+                    // Full exit: stop all background activity (the device is a 1GB-RAM
+                    // speaker; leaving the dashboard running in the background makes the
+                    // whole system sluggish). The Home ROLE is untouched — pressing Home
+                    // after this just cold-starts the dashboard again (~1s).
+                    userExit = true;
+                    try {
+                        // Tell the root helper watcher not to re-front us.
+                        java.io.FileWriter fw = new java.io.FileWriter("/data/local/tmp/droiddeck_guard", false);
+                        fw.write("0");
+                        fw.close();
+                    } catch (Exception ignored) {
+                    }
+                    stopHomeGuard();
+                    if (android.os.Build.VERSION.SDK_INT >= 21) {
+                        finishAndRemoveTask();
+                    } else {
+                        finishAffinity();
+                    }
+                    ui.postDelayed(() -> android.os.Process.killProcess(android.os.Process.myPid()), 150);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    @Override
+    public void onBackPressed() {
+        // Acting as the device Home app: BACK must not finish us.
+        if (appDrawerMode || fullscreenMediaMode || flipClockMode || !folderStack.isEmpty()) {
+            if (!folderStack.isEmpty()) {
+                popFolder();
+                return;
+            }
+            appDrawerMode = false;
+            fullscreenMediaMode = false;
+            flipClockMode = false;
+            renderCurrentView();
+            return;
+        }
+        if (currentPageIndex != 0) {
+            currentPageIndex = 0;
+            renderCurrentView();
+            return;
+        }
+        // Already at the main dashboard: swallow BACK (Home app behavior).
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent != null) setIntent(intent);
+        // Returning to the deck (Home / launcher icon while running): leave the
+        // app drawer and fullscreen overlays so the dashboard is visible again.
+        if (appDrawerMode || fullscreenMediaMode || flipClockMode) {
+            appDrawerMode = false;
+            fullscreenMediaMode = false;
+            flipClockMode = false;
+            renderCurrentView();
+        }
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (activeInstance == this) activeInstance = null;
+        // If we are the default Home and this wasn't a deliberate exit or replacement, immediately
+        // re-launch: MicoLauncher's gesture handler finishes us to steal the screen.
+        if (!userExit && !replacedByNewInstance && isDefaultHomeApp()) {
+            try {
+                Intent self = new Intent(this, MainActivity.class);
+                self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                startActivity(self);
+            } catch (Exception ignored) {
+            }
+        }
+        ui.removeCallbacks(localClockTick);
+        ui.removeCallbacks(localPomoTick);
+        if (micoBrowser != null) {
+            try {
+                micoBrowser.disconnect();
+            } catch (Exception ignored) {
+            }
+            micoBrowser = null;
+            micoController = null;
+        }
+        wsGen++;                  // silence callbacks from the socket we are closing
         ui.removeCallbacksAndMessages(null);
-        if (ws != null) ws.close();
+        if (ws != null) {
+            ws.close();
+            ws = null;
+        }
     }
 
     private void applyImmersiveMode() {
@@ -315,6 +717,10 @@ public class MainActivity extends Activity {
 
         topBar.addView(makeTopPill("‹", v -> switchPage(-1)));
         topBar.addView(makeTopPill("›", v -> switchPage(1)));
+        exitPill = makeTopPill("退出", v -> exitKioskConfirm());
+        exitPill.setVisibility(View.GONE);
+        topBar.addView(exitPill);
+        topBar.addView(makeTopPill("应用", v -> openAppDrawer()));
         topBar.addView(makeTopPill("夜", v -> toggleBrightness()));
         topBar.addView(makeTopPill("连", v -> showConnectDialog()));
 
@@ -580,7 +986,7 @@ public class MainActivity extends Activity {
             touchStartX = ev.getX();
             touchStartY = ev.getY();
         } else if (ev.getAction() == MotionEvent.ACTION_UP) {
-            if (!isDraggingWidget) {
+            if (!isDraggingWidget && !BentoWidgets.VerticalSliderView.isAnyDragging()) {
                 float dx = ev.getX() - touchStartX;
                 float dy = ev.getY() - touchStartY;
                 if (Math.abs(dx) > dp(75) && Math.abs(dx) > Math.abs(dy) * 1.4f) {
@@ -597,6 +1003,11 @@ public class MainActivity extends Activity {
     }
 
     private void switchPage(int delta) {
+        if (appDrawerMode) {
+            appDrawerMode = false;
+            renderCurrentView();
+            return;
+        }
         if (flipClockMode) {
             flipClockMode = false;
             renderCurrentView();
@@ -668,6 +1079,10 @@ public class MainActivity extends Activity {
             if (topBar != null) topBar.setVisibility(View.GONE);
             if (rootLayout != null) rootLayout.setPadding(0, 0, 0, 0);
             renderFlipClockPage();
+        } else if (appDrawerMode) {
+            if (topBar != null) topBar.setVisibility(View.GONE);
+            if (rootLayout != null) rootLayout.setPadding(0, 0, 0, 0);
+            renderAppDrawer();
         } else if (fullscreenMediaMode) {
             if (topBar != null) topBar.setVisibility(View.GONE);
             if (rootLayout != null) rootLayout.setPadding(0, 0, 0, 0);
@@ -675,6 +1090,7 @@ public class MainActivity extends Activity {
         } else {
             if (topBar != null) topBar.setVisibility(View.VISIBLE);
             if (backPill != null) backPill.setVisibility(folderStack.isEmpty() ? View.GONE : View.VISIBLE);
+            if (exitPill != null) exitPill.setVisibility(kioskMode ? View.VISIBLE : View.GONE);
             if (rootLayout != null) rootLayout.setPadding(dp(8), dp(5), dp(8), dp(7));
             renderBentoPage();
         }
@@ -723,8 +1139,8 @@ public class MainActivity extends Activity {
 
         FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        pillLp.topMargin = dp(6);
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        pillLp.bottomMargin = dp(12);
         parent.addView(islandPill, pillLp);
     }
 
@@ -733,7 +1149,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(clearFeedbackTask);
         islandPill.animate().cancel();
         islandPill.animate()
-                .translationY(-dp(32))
+                .translationY(dp(24))
                 .scaleX(0.55f)
                 .scaleY(0.72f)
                 .alpha(0f)
@@ -796,7 +1212,7 @@ public class MainActivity extends Activity {
             islandPill.setAlpha(0f);
             islandPill.setScaleX(0.45f);
             islandPill.setScaleY(0.68f);
-            islandPill.setTranslationY(-dp(36));
+            islandPill.setTranslationY(dp(28));
             islandPill.animate()
                     .translationY(0f)
                     .scaleX(1f)
@@ -813,6 +1229,7 @@ public class MainActivity extends Activity {
     private void autoDiscoverAndConnect() {
         titleView.setText("正在局域网自动搜索电脑...");
         DiscoveryClient.discoverAsync(18192, hosts -> ui.post(() -> {
+            if (isFinishing() || isDestroyed() || replacedByNewInstance) return;
             if (!hosts.isEmpty()) {
                 DiscoveryClient.HostOffer first = hosts.get(0);
                 saveAndConnect(first.host, first.port);
@@ -824,10 +1241,41 @@ public class MainActivity extends Activity {
     }
 
     private void saveAndConnect(String host, int port) {
+        saveAndConnect(host, port, currentToken);
+    }
+
+    private void saveAndConnect(String host, int port, String token) {
         currentHost = host.trim();
         currentPort = port;
-        prefs.edit().putString(KEY_HOST, currentHost).putInt(KEY_PORT, currentPort).apply();
+        currentToken = token != null ? token.trim() : "";
+        // Per-host token bookkeeping: remember which token worked for which server,
+        // keyed by "host:port". The global KEY_TOKEN stays as the fallback/default.
+        String key = currentHost + ":" + currentPort;
+        if (!currentToken.isEmpty()) {
+            tokenPrefs.edit().putString(key, currentToken).apply();
+        } else {
+            String remembered = tokenPrefs.getString(key, "");
+            if (!remembered.isEmpty()) currentToken = remembered;
+        }
+        prefs.edit()
+                .putString(KEY_HOST, currentHost)
+                .putInt(KEY_PORT, currentPort)
+                .putString(KEY_TOKEN, currentToken)
+                .apply();
         connectToHost(currentHost, currentPort);
+    }
+
+    /** Token for a host we are about to connect to: exact per-host entry first,
+     *  then the global default, then empty (server may not require one). */
+    private String tokenForHost(String host, int port) {
+        String key = host.trim() + ":" + port;
+        String perHost = tokenPrefs.getString(key, "");
+        if (!perHost.isEmpty()) return perHost;
+        return prefs.getString(KEY_TOKEN, "");
+    }
+
+    private String getInstanceTag() {
+        return instanceTag;
     }
 
     private String getDeviceDisplayName() {
@@ -858,6 +1306,7 @@ public class MainActivity extends Activity {
 
     private void connectToHost(String host, int port) {
         ui.removeCallbacks(reconnectTask);
+        final int gen = ++wsGen;
         if (ws != null) {
             ws.close();
             ws = null;
@@ -866,10 +1315,11 @@ public class MainActivity extends Activity {
         statusDot.setTextColor(Color.parseColor("#F59E0B"));
         titleView.setText("正在连接 " + host + ":" + port + " ...");
 
-        ws = new SimpleWebSocket(host, port, "/ws", new SimpleWebSocket.Listener() {
+        SimpleWebSocket.Listener wsListener = new SimpleWebSocket.Listener() {
             @Override
             public void onOpen() {
                 ui.post(() -> {
+                    if (gen != wsGen) return;
                     connected = true;
                     statusDot.setTextColor(Color.parseColor("#22C55E"));
                     try {
@@ -880,6 +1330,8 @@ public class MainActivity extends Activity {
                         hello.put("android", "Android " + (Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : ""));
                         DisplayMetrics dm = getResources().getDisplayMetrics();
                         hello.put("screen", dm.widthPixels + "×" + dm.heightPixels);
+                        hello.put("instance", getInstanceTag());
+                        hello.put("apps", buildDeviceAppsJson());
                         ws.sendText(hello.toString());
                     } catch (Exception ignored) {
                     }
@@ -888,20 +1340,28 @@ public class MainActivity extends Activity {
 
             @Override
             public void onMessage(String text) {
-                ui.post(() -> handleServerMessage(text));
+                ui.post(() -> {
+                    if (gen != wsGen) return;
+                    handleServerMessage(text);
+                });
             }
 
             @Override
             public void onClose(String reason) {
                 ui.post(() -> {
+                    if (gen != wsGen) return;   // a newer connection owns the UI now
                     connected = false;
                     statusDot.setTextColor(Color.parseColor("#EF4444"));
-                    titleView.setText("已断开 (" + host + ") · 3秒后重连");
+                    boolean authFailed = reason != null && reason.contains("令牌") || reason != null && reason.contains("401");
+                    titleView.setText(authFailed
+                            ? "需要配对令牌 · 点右上角「连」重新连接"
+                            : "已断开 (" + host + ") · 3秒后重连");
                     ui.removeCallbacks(reconnectTask);
-                    ui.postDelayed(reconnectTask, 3000);
+                    if (!authFailed) ui.postDelayed(reconnectTask, 3000);
                 });
             }
-        });
+        };
+        ws = new SimpleWebSocket(host, port, "/ws", currentToken, wsListener);
         ws.connect();
     }
 
@@ -911,14 +1371,21 @@ public class MainActivity extends Activity {
             String type = obj.optString("type");
             if ("init".equals(type)) {
                 serverName = obj.optString("serverName", "电脑");
+                kioskMode = obj.optBoolean("kiosk", kioskMode);
+                persistKioskMode(kioskMode);
                 loadIconsFromJson(obj.optJSONObject("icons"));
                 deckConfig = DeckModels.DeckConfig.fromJson(obj.optJSONObject("deck"));
+                persistDeckConfig(obj.optJSONObject("deck"));
                 latestMetrics = DeckModels.Metrics.fromJson(obj.optJSONObject("metrics"));
+                persistLiveSnapshot(obj.optJSONObject("metrics"));
                 applyKeepScreenOn();
                 renderCurrentView();
             } else if ("config".equals(type)) {
+                kioskMode = obj.optBoolean("kiosk", kioskMode);
+                persistKioskMode(kioskMode);
                 loadIconsFromJson(obj.optJSONObject("icons"));
                 deckConfig = DeckModels.DeckConfig.fromJson(obj.optJSONObject("deck"));
+                persistDeckConfig(obj.optJSONObject("deck"));
                 applyKeepScreenOn();
                 renderCurrentView();
                 showFeedback("仪表盘已同步");
@@ -983,6 +1450,7 @@ public class MainActivity extends Activity {
                 );
             } else if ("metrics".equals(type)) {
                 latestMetrics = DeckModels.Metrics.fromJson(obj.optJSONObject("metrics"));
+                persistLiveSnapshot(obj.optJSONObject("metrics"));
                 refreshLiveMetrics();
             } else if ("lyric_tick".equals(type)) {
                 if (latestMetrics.media != null) {
@@ -1003,13 +1471,21 @@ public class MainActivity extends Activity {
                 if (!cid.isEmpty() && !cid.equals(currentCoverId) && !b64.isEmpty()) {
                     try {
                         byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
-                        Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                        Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
                         if (bmp != null) {
                             Bitmap old = currentCoverBitmap;
                             currentCoverBitmap = bmp;
                             currentCoverId = cid;
                             refreshLiveMetrics();
-                            if (old != null && !old.isRecycled()) old.recycle();
+                            if (old != null && old != bmp && !old.isRecycled()) {
+                                for (MediaBinding mb : mediaBindings) {
+                                    if (mb.coverView != null) mb.coverView.setBitmap(bmp);
+                                    if (mb.videoThumbView != null) mb.videoThumbView.setBitmap(bmp);
+                                }
+                                old.recycle();
+                            }
                         }
                     } catch (Exception ignored) {
                     }
@@ -1040,6 +1516,22 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE) {
+            for (MediaBinding mb : mediaBindings) {
+                if (mb.coverView != null) mb.coverView.setBitmap(null);
+                if (mb.videoThumbView != null) mb.videoThumbView.setBitmap(null);
+            }
+            if (currentCoverBitmap != null && !currentCoverBitmap.isRecycled()) {
+                currentCoverBitmap.recycle();
+            }
+            currentCoverBitmap = null;
+            currentCoverId = "";
+        }
+    }
+
     private void applyKeepScreenOn() {
         if (deckConfig.keepScreenOn) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1055,6 +1547,7 @@ public class MainActivity extends Activity {
         overviewBindings.clear();
         monitorBindings.clear();
         mediaBindings.clear();
+        mediaSourcePills.clear();
         weatherBindings.clear();
         pomoBindings.clear();
         ringBindings.clear();
@@ -1067,15 +1560,21 @@ public class MainActivity extends Activity {
     private void renderPlaceholder(String text) {
         gridHost.removeAllViews();
         clearBindings();
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(Color.parseColor("#A1A1AA"));
-        tv.setTextSize(15);
-        tv.setGravity(Gravity.CENTER);
-        tv.setLayoutParams(new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        tv.setOnClickListener(v -> showConnectDialog());
-        gridHost.addView(tv);
+        // Cold start / no server yet: still render the dashboard shell so the app looks
+        // like the real UI (bento grid + widgets from the cached/empty config) instead of
+        // a bare "connect me" screen. A subtle hint row is layered on top.
+        renderBentoPage();
+        TextView hint = new TextView(this);
+        hint.setText(text);
+        hint.setTextColor(Color.parseColor("#88A1A1AA"));
+        hint.setTextSize(10.5f);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(dp(8), dp(4), dp(8), dp(4));
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        hlp.bottomMargin = dp(10);
+        gridHost.addView(hint, hlp);
     }
 
     private GradientDrawable cardBg(int color, int radiusDp, boolean withBorder) {
@@ -1129,12 +1628,54 @@ public class MainActivity extends Activity {
         return (p != null && p.rows > 0) ? p.rows : Math.max(1, deckConfig.rows);
     }
 
+    /** Local skeleton page used before any server config arrives. */
+    private void seedDefaultPage() {
+        // Never connected to any PC (no cached dashboard): minimal single page so the
+        // app is still usable — media card + clock + apps + connect tile.
+        DeckModels.PageItem page = new DeckModels.PageItem();
+        page.id = "local_home";
+        page.name = "主页";
+        page.cols = 4;
+        page.rows = 2;
+
+        DeckModels.ButtonItem media = new DeckModels.ButtonItem();
+        media.id = "local_media";
+        media.row = 0; media.col = 0; media.rowSpan = 2; media.colSpan = 2;
+        media.type = "media_card"; media.label = "媒体控制";
+        media.icon = "play"; media.color = "#16161A";
+        page.buttons.add(media);
+
+        DeckModels.ButtonItem clock = new DeckModels.ButtonItem();
+        clock.id = "local_clock";
+        clock.row = 0; clock.col = 2; clock.rowSpan = 1; clock.colSpan = 2;
+        clock.type = "clock_card"; clock.label = "时钟";
+        clock.icon = "clock"; clock.color = "#16161A";
+        page.buttons.add(clock);
+
+        DeckModels.ButtonItem connect = new DeckModels.ButtonItem();
+        connect.id = "local_connect";
+        connect.row = 1; connect.col = 2; connect.rowSpan = 1; connect.colSpan = 1;
+        connect.type = "app_launcher"; connect.label = "连接电脑";
+        connect.icon = "globe"; connect.color = "#2563EB";
+        connect.appPackage = "local:connect";
+        page.buttons.add(connect);
+
+        DeckModels.ButtonItem appsEntry = new DeckModels.ButtonItem();
+        appsEntry.id = "local_apps";
+        appsEntry.row = 1; appsEntry.col = 3; appsEntry.rowSpan = 1; appsEntry.colSpan = 1;
+        appsEntry.type = "app_launcher"; appsEntry.label = "应用";
+        appsEntry.icon = "apps"; appsEntry.color = "#18181C";
+        page.buttons.add(appsEntry);
+
+        deckConfig.pages.add(page);
+        currentPageIndex = 0;
+    }
+
     private void renderBentoPage() {
         gridHost.removeAllViews();
         clearBindings();
         if (deckConfig.pages.isEmpty()) {
-            renderPlaceholder("电脑端尚未配置仪表盘页面");
-            return;
+            seedDefaultPage();
         }
         if (currentPageIndex >= deckConfig.pages.size()) {
             currentPageIndex = 0;
@@ -1506,10 +2047,46 @@ public class MainActivity extends Activity {
         renderFullscreenMediaPage();
     }
 
+    private TextView makeMediaSourcePill(boolean large) {
+        TextView pill = new TextView(this);
+        pill.setText("电脑");
+        pill.setTextColor(Color.WHITE);
+        pill.setTextSize(large ? 11.5f : 10.5f);
+        pill.setTypeface(Typeface.DEFAULT_BOLD);
+        pill.setGravity(Gravity.CENTER);
+        pill.setMinimumHeight(dp(large ? 32 : 28));
+        pill.setMinimumWidth(dp(large ? 56 : 48));
+        pill.setPadding(dp(large ? 12 : 10), dp(large ? 5 : 4), dp(large ? 12 : 10), dp(large ? 5 : 4));
+        pill.setBackground(cardBg(Color.parseColor("#2AFFFFFF"), large ? 14 : 12, true));
+        attachSpringTap(pill, () -> {
+            if (!connected) {
+                showFeedback("当前离线 · 仅本机音频可用");
+                return;
+            }
+            if (shouldUseLocalMedia()) {
+                mediaSourceMode = "pc";
+                localOptimisticPlaying = null;
+                showFeedback("已切换为电脑媒体");
+            } else {
+                mediaSourceMode = "local";
+                showFeedback("已切换为本机音频");
+            }
+            refreshLiveMetrics();
+        });
+        mediaSourcePills.add(pill);
+        return pill;
+    }
+
     private LinearLayout buildFullscreenRightActions() {
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView srcPill = makeMediaSourcePill(true);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.rightMargin = dp(8);
+        actions.addView(srcPill, slp);
 
         TextView styleBtn = new TextView(this);
         styleBtn.setText("❖ " + FS_STYLE_NAMES[activeFullscreenStyle % FS_STYLE_NAMES.length]);
@@ -2173,6 +2750,7 @@ public class MainActivity extends Activity {
         if ("system_rings".equals(type)) return buildRingGridCard(b, false);
         if ("agent_balance".equals(type)) return buildAgentBalanceCard(b);
         if ("monitor".equals(type)) return buildSimpleMonitorCard(b);
+        if ("app_launcher".equals(type)) return buildAppLauncherCard(b);
         return buildActionTile(b, bigTile);
     }
 
@@ -2305,7 +2883,7 @@ public class MainActivity extends Activity {
         statusRow.addView(sunIco, new LinearLayout.LayoutParams(dp(19), dp(19)));
 
         TextView statusTv = new TextView(this);
-        statusTv.setText("北京 · 晴");
+        statusTv.setText("离线 · 暂无天气");
         statusTv.setTextColor(Color.WHITE);
         statusTv.setTextSize(12.5f);
         statusTv.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2341,6 +2919,7 @@ public class MainActivity extends Activity {
         WeatherBinding bind = new WeatherBinding();
         bind.backdrop = backdrop;
         bind.pixelTempView = pixelTemp;
+        bind.statusIconView = sunIco;
         bind.statusView = statusTv;
         bind.daysContainer = daysRow;
         bind.showDays = b.rowSpan >= 2;
@@ -2428,6 +3007,7 @@ public class MainActivity extends Activity {
         bind.statusView = stTv;
         bind.barView = bar;
         pomoBindings.add(bind);
+        if (!connected) renderLocalPomodoro();
         return card;
     }
 
@@ -2697,6 +3277,9 @@ public class MainActivity extends Activity {
         appTv.setPadding(dp(5), 0, 0, 0);
         appTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         topRow.addView(appTv);
+
+        TextView srcPill = makeMediaSourcePill(false);
+        topRow.addView(srcPill);
         card.addView(topRow);
 
         // Middle row: Left (Title + Artist + Lyric) | Right (Bencho VinylSleeveView)
@@ -2792,6 +3375,7 @@ public class MainActivity extends Activity {
         MediaBinding bind = new MediaBinding();
         bind.card = card;
         bind.appView = appTv;
+        bind.sourcePill = srcPill;
         bind.titleView = titleTv;
         bind.artistView = artistTv;
         bind.lyricView = lyricTv;
@@ -2858,7 +3442,7 @@ public class MainActivity extends Activity {
         card.setBackground(cardBg(safeColor(b.color, "#16161A"), 16, true));
 
         TextView t = new TextView(this);
-        t.setText("--:--");
+        t.setText(localTimeStr());
         t.setTextColor(Color.WHITE);
         t.setTextSize(23);
         t.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2868,7 +3452,7 @@ public class MainActivity extends Activity {
         card.addView(t);
 
         TextView d = new TextView(this);
-        d.setText("");
+        d.setText(localDateStr());
         d.setTextColor(Color.parseColor("#A1A1AA"));
         d.setTextSize(10);
         d.setSingleLine(true);
@@ -3180,13 +3764,32 @@ public class MainActivity extends Activity {
             s.valView.setText(String.valueOf(v));
             s.sparkView.setValues(isMem ? latestMetrics.memHistory : latestMetrics.cpuHistory);
         }
+        String shownTime = latestMetrics.timeStr;
+        String shownDate = latestMetrics.dateStr;
+        if (!connected || shownTime == null || shownTime.isEmpty() || "--:--".equals(shownTime)) {
+            shownTime = localTimeStr();
+            shownDate = localDateStr();
+        }
         for (ClockBinding c : clockBindings) {
-            c.timeView.setText(latestMetrics.timeStr);
-            c.dateView.setText(latestMetrics.dateStr);
+            c.timeView.setText(shownTime);
+            c.dateView.setText(shownDate);
+        }
+        int shownVolume = latestMetrics.muted ? 0 : latestMetrics.volume;
+        if (!connected) {
+            android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am != null) {
+                try {
+                    int max = Math.max(1, am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
+                    int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+                    boolean sysMuted = am.isStreamMute(android.media.AudioManager.STREAM_MUSIC);
+                    shownVolume = sysMuted ? 0 : Math.round(cur * 100f / max);
+                } catch (Exception ignored) {
+                }
+            }
         }
         for (VolBinding v : volBindings) {
-            v.slider.setValueFromServer(latestMetrics.volume);
-            v.numView.setText(latestMetrics.volume + "%");
+            v.slider.setValueFromServer(shownVolume);
+            v.numView.setText(shownVolume + "%");
         }
         for (OverviewBinding o : overviewBindings) {
             long cpu = Math.round(latestMetrics.cpuPercent);
@@ -3208,7 +3811,7 @@ public class MainActivity extends Activity {
             else m.valView.setText(Math.round(latestMetrics.cpuPercent) + "%");
         }
         if (flipHourView != null && flipMinView != null) {
-            String t = latestMetrics.timeStr != null ? latestMetrics.timeStr : "--:--";
+            String t = (shownTime != null && !shownTime.isEmpty()) ? shownTime : localTimeStr();
             String[] parts = t.split(":");
             if (parts.length >= 2) {
                 flipHourView.setText(parts[0]);
@@ -3216,15 +3819,22 @@ public class MainActivity extends Activity {
             }
             if (flipMetaView != null) {
                 DeckModels.WeatherState w = latestMetrics.weather;
-                String wPart = (w != null && w.city != null && !w.city.isEmpty())
+                String wPart = (w != null && w.ok && w.city != null && !w.city.isEmpty())
                         ? ("  ·  " + w.city + " " + w.temp + "° " + w.desc) : "";
-                flipMetaView.setText((latestMetrics.dateStr != null ? latestMetrics.dateStr : "") + wPart);
+                flipMetaView.setText((shownDate != null ? shownDate : "") + wPart);
             }
         }
         DeckModels.WeatherState wsState = latestMetrics.weather;
-        if (wsState != null && !weatherBindings.isEmpty()) {
+        if (!weatherBindings.isEmpty()) {
             for (WeatherBinding wb : weatherBindings) {
+                if (wsState == null || !wsState.ok) {
+                    if (wb.pixelTempView != null) wb.pixelTempView.setText("--°");
+                    if (wb.statusView != null) wb.statusView.setText("离线 · 暂无天气");
+                    if (wb.daysContainer != null) wb.daysContainer.removeAllViews();
+                    continue;
+                }
                 if (wb.backdrop != null) wb.backdrop.setWeatherIcon(wsState.icon);
+                if (wb.statusIconView != null) wb.statusIconView.setIconName(wsState.icon);
                 if (wb.pixelTempView != null) wb.pixelTempView.setText(wsState.temp + "°");
                 if (wb.statusView != null) wb.statusView.setText(wsState.city + " · " + wsState.desc);
                 if (wb.showDays && wb.daysContainer != null) {
@@ -3261,14 +3871,20 @@ public class MainActivity extends Activity {
             }
         }
         DeckModels.PomodoroState ps = latestMetrics.pomodoro;
-        if (ps != null && !pomoBindings.isEmpty()) {
-            for (PomoBinding pb : pomoBindings) {
-                pb.timeView.setText(ps.text);
-                pb.barView.setPercent(ps.progress);
-                if (ps.done) pb.statusView.setText("专注完成! 点击再来一轮");
-                else if (ps.running) pb.statusView.setText("专注中 · 点击暂停");
-                else if ("paused".equals(ps.state)) pb.statusView.setText("已暂停 · 点击继续");
-                else pb.statusView.setText("点击开始 25 分钟");
+        if (!pomoBindings.isEmpty()) {
+            if (!connected) {
+                renderLocalPomodoro();
+            } else if (ps != null) {
+                localPomoRunning = false;
+                ui.removeCallbacks(localPomoTick);
+                for (PomoBinding pb : pomoBindings) {
+                    pb.timeView.setText(ps.text);
+                    pb.barView.setPercent(ps.progress);
+                    if (ps.done) pb.statusView.setText("专注完成! 点击再来一轮");
+                    else if (ps.running) pb.statusView.setText("专注中 · 点击暂停");
+                    else if ("paused".equals(ps.state)) pb.statusView.setText("已暂停 · 点击继续");
+                    else pb.statusView.setText("点击开始 25 分钟");
+                }
             }
         }
         if (!ringBindings.isEmpty()) {
@@ -3402,6 +4018,74 @@ public class MainActivity extends Activity {
             }
         }
         DeckModels.MediaState ms = latestMetrics.media;
+        android.media.AudioManager mediaAm = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        boolean pcPlayingNow = latestMetrics.media != null && latestMetrics.media.isPlaying;
+        boolean localActiveNow = mediaAm != null && mediaAm.isMusicActive();
+        if (localActiveNow) localMediaActiveOnce = true;
+        if (localActiveNow != lastLocalPlayingState) {
+            localOptimisticPlaying = null;
+        }
+        // Edge-triggered auto-switching: whichever device starts playing wins,
+        // and stopping one falls back to the other if it is still playing.
+        if (connected && ws != null) {
+            boolean pcStarted = pcPlayingNow && !lastPcPlayingState;
+            boolean localStarted = localActiveNow && !lastLocalPlayingState;
+            boolean pcStopped = !pcPlayingNow && lastPcPlayingState;
+            boolean localStopped = !localActiveNow && lastLocalPlayingState;
+            if (pcStarted) {
+                mediaSourceMode = "pc";
+            } else if (localStarted && !pcPlayingNow) {
+                mediaSourceMode = "local";
+            } else if (pcStopped && localActiveNow) {
+                mediaSourceMode = "local";
+            } else if (localStopped && pcPlayingNow) {
+                mediaSourceMode = "pc";
+            }
+        }
+        lastPcPlayingState = pcPlayingNow;
+        lastLocalPlayingState = localActiveNow;
+        boolean useLocal = shouldUseLocalMedia(localActiveNow);
+        if (useLocal) {
+            boolean shownPlaying = localOptimisticPlaying != null ? localOptimisticPlaying : localActiveNow;
+            DeckModels.MediaState lms = new DeckModels.MediaState();
+            lms.active = shownPlaying;
+            lms.app = "本机音频";
+            lms.title = shownPlaying ? "本机播放中" : (localMediaActiveOnce ? "已暂停" : "本机音频");
+            lms.artist = "小爱 / 本机控制";
+            lms.isPlaying = shownPlaying;
+            lms.posText = "";
+            lms.durText = "";
+            lms.coverColor = shownPlaying ? "#1D4ED8" : "#3B3044";
+            ms = lms;
+        }
+        if (!mediaSourcePills.isEmpty()) {
+            String pillText;
+            int pillColor;
+            if (!connected) {
+                pillText = "本机";
+                pillColor = Color.parseColor("#663B82F6");
+            } else if (useLocal && pcPlayingNow) {
+                pillText = "本机 · 电脑♪";
+                pillColor = Color.parseColor("#883B82F6");
+            } else if (useLocal) {
+                pillText = "本机";
+                pillColor = Color.parseColor("#993B82F6");
+            } else if (localActiveNow) {
+                pillText = "电脑 · 本机♪";
+                pillColor = Color.parseColor("#5510B981");
+            } else {
+                pillText = "电脑";
+                pillColor = Color.parseColor("#2AFFFFFF");
+            }
+            String pillTag = pillText + "|" + pillColor;
+            for (TextView p : mediaSourcePills) {
+                if (!pillTag.equals(p.getTag())) {
+                    p.setTag(pillTag);
+                    p.setText(pillText);
+                    p.setBackground(cardBg(pillColor, 13, true));
+                }
+            }
+        }
         if (ms != null) {
             String curTitle = ms.title != null ? ms.title : "";
             if (!curTitle.equals(lastMediaTitleForAuto)) {
@@ -3537,7 +4221,8 @@ public class MainActivity extends Activity {
                         ? currentCoverBitmap : null;
                 if (mb.posterBackdrop != null) {
                     mb.posterBackdrop.setPoster(activeBmp, tint);
-                } else {
+                } else if (tint != mb.lastTint) {
+                    mb.lastTint = tint;
                     mb.card.setBackground(mb.isFullscreen ? fullscreenGradientBg(tint) : mediaGradientBg(tint));
                 }
                 if (mb.videoThumbView != null) {
@@ -3553,7 +4238,7 @@ public class MainActivity extends Activity {
                             mb.coverView.setScaleY(0.92f);
                             mb.coverView.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260).start();
                         }
-                    } else if (ms.coverId == null || ms.coverId.isEmpty()) {
+                    } else {
                         mb.coverView.setBitmap(null);
                     }
                 }
@@ -3569,7 +4254,31 @@ public class MainActivity extends Activity {
     }
 
     private void sendPomodoroCmd(String cmd) {
-        if (!connected || ws == null) return;
+        if (!connected || ws == null) {
+            if ("reset".equals(cmd)) {
+                localPomoRunning = false;
+                localPomoDone = false;
+                localPomoRemainSec = LOCAL_POMO_TOTAL_SEC;
+                ui.removeCallbacks(localPomoTick);
+                renderLocalPomodoro();
+                showFeedback("番茄专注已重置（本地）");
+            } else {
+                if (localPomoDone || localPomoRemainSec <= 0) {
+                    localPomoDone = false;
+                    localPomoRemainSec = LOCAL_POMO_TOTAL_SEC;
+                }
+                localPomoRunning = !localPomoRunning;
+                ui.removeCallbacks(localPomoTick);
+                if (localPomoRunning) {
+                    ui.postDelayed(localPomoTick, 1000);
+                    showFeedback("专注已开始（本地）");
+                } else {
+                    showFeedback("已暂停（本地）");
+                }
+                renderLocalPomodoro();
+            }
+            return;
+        }
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", "pomodoro_cmd");
@@ -3579,9 +4288,28 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void sendMediaCmd(String cmd) {
+    private boolean shouldUseLocalMedia() {
+        android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        boolean localActive = am != null && am.isMusicActive();
+        return shouldUseLocalMedia(localActive);
+    }
+
+    private boolean shouldUseLocalMedia(boolean localActiveNow) {
         if (!connected || ws == null) {
-            Toast.makeText(this, "未连接到电脑", Toast.LENGTH_SHORT).show();
+            return localOptimisticPlaying != null || localActiveNow || localMediaActiveOnce;
+        }
+        if ("local".equals(mediaSourceMode)) return true;
+        if ("pc".equals(mediaSourceMode)) return false;
+        // auto: prefer PC when PC is actively playing; otherwise show Android if playing
+        DeckModels.MediaState pcMs = latestMetrics != null ? latestMetrics.media : null;
+        boolean pcPlaying = pcMs != null && pcMs.isPlaying;
+        if (pcPlaying) return false;
+        return localActiveNow || (localOptimisticPlaying != null && localOptimisticPlaying);
+    }
+
+    private void sendMediaCmd(String cmd) {
+        if (!connected || ws == null || shouldUseLocalMedia()) {
+            dispatchLocalMediaCmd(cmd);
             return;
         }
         try {
@@ -3593,8 +4321,292 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Offline fallback: control Android's local media playback / volume via AudioManager.
+     *  Never called while connected to the PC server. */
+    private void dispatchLocalMediaCmd(String cmd) {
+        if (cmd == null) return;
+        android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        if (am == null) {
+            showFeedback("本机音频服务不可用");
+            return;
+        }
+        int keyCode = -1;
+        String label = "";
+        switch (cmd) {
+            case "play_pause":
+                keyCode = android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
+                label = "本机 · 播放/暂停";
+                break;
+            case "next":
+                keyCode = android.view.KeyEvent.KEYCODE_MEDIA_NEXT;
+                label = "本机 · 下一曲";
+                break;
+            case "prev":
+                keyCode = android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+                label = "本机 · 上一曲";
+                break;
+            case "seek_fwd":
+                keyCode = android.view.KeyEvent.KEYCODE_MEDIA_FAST_FORWARD;
+                label = "本机 · 快进";
+                break;
+            case "seek_back":
+                keyCode = android.view.KeyEvent.KEYCODE_MEDIA_REWIND;
+                label = "本机 · 快退";
+                break;
+            case "mute":
+                try {
+                    boolean wasMuted = am.isStreamMute(android.media.AudioManager.STREAM_MUSIC);
+                    am.adjustStreamVolume(
+                            android.media.AudioManager.STREAM_MUSIC,
+                            android.media.AudioManager.ADJUST_TOGGLE_MUTE, 0);
+                    boolean muted = am.isStreamMute(android.media.AudioManager.STREAM_MUSIC);
+                    if (muted != wasMuted) {
+                        localPreMuteVol = -1;
+                        showFeedback(muted ? "本机已静音" : "本机已取消静音");
+                        refreshLiveMetrics();
+                        return;
+                    }
+                    // LX04 firmware clamps STREAM_MUSIC to [1..20] and ignores mute toggles:
+                    // fall back to dropping to 1 and restoring the saved volume on next tap.
+                    int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+                    if (localPreMuteVol > 1) {
+                        int restore = localPreMuteVol;
+                        localPreMuteVol = -1;
+                        am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, restore, 0);
+                        showFeedback("本机已恢复音量");
+                    } else if (cur > 1) {
+                        localPreMuteVol = cur;
+                        am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, 1, 0);
+                        showFeedback("本机音量已调至最低");
+                    } else {
+                        showFeedback("本机已取消静音");
+                    }
+                    refreshLiveMetrics();
+                } catch (Exception ignored) {
+                    showFeedback("本机静音切换失败");
+                }
+                return;
+            default:
+                showFeedback("连接电脑后可用");
+                return;
+        }
+        ensureMicoMediaController();
+        // 1) Try direct MediaController attached to MICO.player.music (bypasses dead MICO.player.video session).
+        if (micoController != null) {
+            try {
+                android.media.session.MediaController.TransportControls tc = micoController.getTransportControls();
+                android.media.session.PlaybackState ps = micoController.getPlaybackState();
+                boolean playing = (ps != null && ps.getState() == android.media.session.PlaybackState.STATE_PLAYING)
+                        || am.isMusicActive();
+                android.util.Log.i("DroidDeckMedia", "micoController cmd=" + cmd + " playing=" + playing
+                        + " state=" + (ps != null ? ps.getState() : -1));
+                switch (cmd) {
+                    case "play_pause":
+                        if (playing) tc.pause(); else tc.play();
+                        localMediaActiveOnce = true;
+                        refreshLocalMediaUi(!playing);
+                        ui.postDelayed(() -> refreshLocalMediaUi(null), 500);
+                        showFeedback(label);
+                        return;
+                    case "next":
+                        tc.skipToNext();
+                        showFeedback(label);
+                        return;
+                    case "prev":
+                        tc.skipToPrevious();
+                        showFeedback(label);
+                        return;
+                    case "seek_fwd":
+                        if (ps != null) tc.seekTo(ps.getPosition() + 10000);
+                        showFeedback(label);
+                        return;
+                    case "seek_back":
+                        if (ps != null) tc.seekTo(Math.max(0, ps.getPosition() - 10000));
+                        showFeedback(label);
+                        return;
+                }
+            } catch (Exception e) {
+                android.util.Log.w("DroidDeckMedia", "micoController failed: " + e);
+            }
+        }
+        // 2) Fallback: send ACTION_MEDIA_BUTTON directly to AudioPlayerService (same intent as its PendingIntent)
+        try {
+            long now = android.os.SystemClock.uptimeMillis();
+            android.content.ComponentName micoSvc = new android.content.ComponentName(
+                    "com.xiaomi.micolauncher",
+                    "com.xiaomi.micolauncher.skills.music.service.AudioPlayerService");
+            Intent down = new Intent(Intent.ACTION_MEDIA_BUTTON);
+            down.setComponent(micoSvc);
+            down.putExtra(Intent.EXTRA_KEY_EVENT,
+                    new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, keyCode, 0));
+            startService(down);
+            Intent up = new Intent(Intent.ACTION_MEDIA_BUTTON);
+            up.setComponent(micoSvc);
+            up.putExtra(Intent.EXTRA_KEY_EVENT,
+                    new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_UP, keyCode, 0));
+            startService(up);
+            android.util.Log.i("DroidDeckMedia", "sent ACTION_MEDIA_BUTTON to AudioPlayerService cmd=" + cmd);
+            showFeedback(label);
+        } catch (Exception e) {
+            android.util.Log.w("DroidDeckMedia", "AudioPlayerService fallback failed: " + e);
+        }
+        // 3) Also dispatch standard media key event for 3rd-party / Bluetooth players
+        try {
+            long now = android.os.SystemClock.uptimeMillis();
+            am.dispatchMediaKeyEvent(new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, keyCode, 0));
+            am.dispatchMediaKeyEvent(new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_UP, keyCode, 0));
+            showFeedback(label);
+        } catch (Exception ignored) {
+            showFeedback("本机媒体控制失败");
+        }
+    }
+
+    private void refreshLocalMediaUi(Boolean optimisticPlaying) {
+        localOptimisticPlaying = optimisticPlaying;
+        if (optimisticPlaying != null) localMediaActiveOnce = true;
+        refreshLiveMetrics();
+    }
+
+    private void refreshOfflineMediaUi(Boolean optimisticPlaying) {
+        if (!connected) refreshLocalMediaUi(optimisticPlaying);
+    }
+
+    private void ensureMicoMediaController() {
+        if (micoController != null || micoBrowserConnecting) return;
+        micoBrowserConnecting = true;
+        try {
+            android.content.ComponentName svc = new android.content.ComponentName(
+                    "com.xiaomi.micolauncher",
+                    "com.xiaomi.micolauncher.skills.music.service.AudioPlayerService");
+            micoBrowser = new android.media.browse.MediaBrowser(
+                    this, svc,
+                    new android.media.browse.MediaBrowser.ConnectionCallback() {
+                        @Override
+                        public void onConnected() {
+                            micoBrowserConnecting = false;
+                            if (isFinishing() || isDestroyed() || replacedByNewInstance || micoBrowser == null) return;
+                            try {
+                                micoController = new android.media.session.MediaController(
+                                        MainActivity.this, micoBrowser.getSessionToken());
+                                android.media.session.PlaybackState ps = micoController.getPlaybackState();
+                                android.media.MediaMetadata md = micoController.getMetadata();
+                                android.util.Log.i("DroidDeckMedia", "connected to MICO AudioPlayerService! state="
+                                        + (ps != null ? ps.getState() : -1)
+                                        + " title=" + (md != null ? md.getString(android.media.MediaMetadata.METADATA_KEY_TITLE) : "null"));
+                            } catch (Exception e) {
+                                android.util.Log.w("DroidDeckMedia", "controller init failed: " + e);
+                            }
+                        }
+
+                        @Override
+                        public void onConnectionFailed() {
+                            micoBrowserConnecting = false;
+                            if (micoBrowser != null) {
+                                try { micoBrowser.disconnect(); } catch (Exception ignored) {}
+                            }
+                            micoBrowser = null;
+                            android.util.Log.w("DroidDeckMedia", "MICO MediaBrowser connection failed");
+                        }
+
+                        @Override
+                        public void onConnectionSuspended() {
+                            micoBrowserConnecting = false;
+                            micoController = null;
+                            if (micoBrowser != null) {
+                                try { micoBrowser.disconnect(); } catch (Exception ignored) {}
+                            }
+                            micoBrowser = null;
+                            android.util.Log.w("DroidDeckMedia", "MICO MediaBrowser suspended");
+                        }
+                    }, null);
+            micoBrowser.connect();
+        } catch (Exception e) {
+            micoBrowserConnecting = false;
+            android.util.Log.w("DroidDeckMedia", "MICO MediaBrowser init failed: " + e);
+        }
+    }
+
+    private DeckModels.ButtonItem findButtonById(String buttonId) {
+        if (buttonId == null || deckConfig == null || deckConfig.pages == null) return null;
+        for (DeckModels.PageItem p : deckConfig.pages) {
+            if (p.buttons == null) continue;
+            for (DeckModels.ButtonItem b : p.buttons) {
+                if (buttonId.equals(b.id)) return b;
+            }
+        }
+        return null;
+    }
+
+    /** Offline-capable tile actions for the local (unconnected) pages. */
+    private boolean handleLocalAction(String id) {
+        if (id == null) return false;
+        switch (id) {
+            case "local_flip":
+                fullscreenMediaMode = false;
+                flipClockMode = true;
+                renderCurrentView();
+                return true;
+            case "local_night":
+                toggleBrightness();
+                return true;
+            case "local_brightness":
+                toggleBrightness();
+                return true;
+            case "local_screenoff": {
+                sendHelperShellAsync("screenoff", "熄屏需要电脑端在线（ADB）");
+                return true;
+            }
+            case "local_recents":
+                sendHelperShellAsync("input keyevent KEYCODE_APP_SWITCH", "需要电脑端在线（ADB）");
+                return true;
+            case "local_back":
+                sendHelperShellAsync("input keyevent KEYCODE_BACK", "需要电脑端在线（ADB）");
+                return true;
+            case "local_homebtn":
+                sendHelperShellAsync("input keyevent KEYCODE_HOME", "需要电脑端在线（ADB）");
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** Ask the root helper (127.0.0.1:18199) to run an allowed shell command off the UI thread. */
+    private void sendHelperShellAsync(String cmd, String failToast) {
+        new Thread(() -> {
+            boolean ok = false;
+            java.net.Socket sock = null;
+            try {
+                sock = new java.net.Socket();
+                sock.connect(new java.net.InetSocketAddress("127.0.0.1", 18199), 800);
+                sock.setSoTimeout(4000);
+                java.io.OutputStream out = sock.getOutputStream();
+                java.io.BufferedReader in = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(sock.getInputStream()));
+                out.write(("__shell__|" + cmd + "\n").getBytes("UTF-8"));
+                out.flush();
+                String resp = in.readLine();
+                ok = "OK".equals(resp);
+            } catch (Exception ignored) {
+            } finally {
+                if (sock != null) {
+                    try { sock.close(); } catch (Exception ignored) {}
+                }
+            }
+            if (!ok && failToast != null && !failToast.isEmpty()) {
+                ui.post(() -> Toast.makeText(MainActivity.this, failToast, Toast.LENGTH_SHORT).show());
+            }
+        }, "DDHelperShell").start();
+    }
+
     private void triggerButton(String buttonId) {
+        // Local (offline) tiles — work without a PC connection.
+        if (handleLocalAction(buttonId)) return;
         if (!connected || ws == null) {
+            DeckModels.ButtonItem b = findButtonById(buttonId);
+            if (b != null && "media".equals(b.actionKind) && !b.actionValue.isEmpty()) {
+                dispatchLocalMediaCmd(b.actionValue);
+                return;
+            }
             Toast.makeText(this, "未连接到电脑", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -3608,7 +4620,19 @@ public class MainActivity extends Activity {
     }
 
     private void sendVolume(int value) {
-        if (!connected || ws == null) return;
+        if (!connected || ws == null) {
+            android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am != null) {
+                int max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
+                int clamped = Math.max(0, Math.min(100, value));
+                int target = Math.round(clamped * max / 100f);
+                try {
+                    am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, target, 0);
+                } catch (Exception ignored) {
+                }
+            }
+            return;
+        }
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", "set_volume");
@@ -3619,59 +4643,133 @@ public class MainActivity extends Activity {
     }
 
     private void showConnectDialog() {
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.setFillViewport(false);
+
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(10), dp(16), dp(6));
+        box.setPadding(dp(16), dp(8), dp(16), dp(4));
+        scroll.addView(box);
 
-        EditText ipInput = new EditText(this);
-        ipInput.setHint("电脑 IP，如 192.168.31.63");
-        ipInput.setText(currentHost);
-        ipInput.setSingleLine(true);
-        box.addView(ipInput);
-
-        EditText portInput = new EditText(this);
-        portInput.setHint("端口 (默认 18191)");
-        portInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        portInput.setText(String.valueOf(currentPort));
-        portInput.setSingleLine(true);
-        box.addView(portInput);
-
+        // Quick actions at top so they are never crushed off-screen on 800x480
         LinearLayout quickRow = new LinearLayout(this);
         quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qLp.bottomMargin = dp(8);
+
         Button scanBtn = new Button(this);
         scanBtn.setText("自动搜索电脑");
+        scanBtn.setTextColor(Color.WHITE);
+        scanBtn.setTextSize(13f);
+        scanBtn.setAllCaps(false);
+        scanBtn.setBackground(cardBg(Color.parseColor("#2563EB"), 10, false));
+        LinearLayout.LayoutParams scanLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        scanLp.rightMargin = dp(6);
+        quickRow.addView(scanBtn, scanLp);
+
         Button usbBtn = new Button(this);
         usbBtn.setText("USB 有线直连");
-        quickRow.addView(scanBtn);
-        quickRow.addView(usbBtn);
-        box.addView(quickRow);
+        usbBtn.setTextColor(Color.WHITE);
+        usbBtn.setTextSize(13f);
+        usbBtn.setAllCaps(false);
+        usbBtn.setBackground(cardBg(Color.parseColor("#334155"), 10, false));
+        LinearLayout.LayoutParams usbLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        usbLp.leftMargin = dp(6);
+        quickRow.addView(usbBtn, usbLp);
+        box.addView(quickRow, qLp);
+
+        // Discovered LAN hosts appear here as clickable one-tap rows
+        LinearLayout hostsContainer = new LinearLayout(this);
+        hostsContainer.setOrientation(LinearLayout.VERTICAL);
+        hostsContainer.setVisibility(View.GONE);
+        box.addView(hostsContainer);
+
+        // IP + Port side-by-side on one compact row
+        LinearLayout addrRow = new LinearLayout(this);
+        addrRow.setOrientation(LinearLayout.HORIZONTAL);
+        EditText ipInput = new EditText(this);
+        ipInput.setHint("电脑 IP，如 192.168.31.219");
+        ipInput.setText(currentHost);
+        ipInput.setTextSize(13.5f);
+        ipInput.setSingleLine(true);
+        ipInput.setPadding(dp(6), dp(6), dp(6), dp(6));
+        LinearLayout.LayoutParams ipLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2.4f);
+        ipLp.rightMargin = dp(6);
+        addrRow.addView(ipInput, ipLp);
+
+        EditText portInput = new EditText(this);
+        portInput.setHint("端口");
+        portInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        portInput.setText(String.valueOf(currentPort));
+        portInput.setTextSize(13.5f);
+        portInput.setSingleLine(true);
+        portInput.setPadding(dp(6), dp(6), dp(6), dp(6));
+        addrRow.addView(portInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        box.addView(addrRow);
+
+        EditText tokenInput = new EditText(this);
+        tokenInput.setHint("配对令牌（局域网免填）");
+        tokenInput.setText(currentToken);
+        tokenInput.setTextSize(12.5f);
+        tokenInput.setSingleLine(true);
+        tokenInput.setPadding(dp(6), dp(6), dp(6), dp(6));
+        box.addView(tokenInput);
 
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("连接电脑 (DroidDeck)")
-                .setView(box)
+                .setView(scroll)
                 .setPositiveButton("连接", (d, w) -> {
                     String h = ipInput.getText().toString().trim();
                     int p = 18191;
                     try {
                         p = Integer.parseInt(portInput.getText().toString().trim());
                     } catch (Exception ignored) {
+                        Toast.makeText(this, "端口无效，请填写 1-65535", Toast.LENGTH_SHORT).show();
+                        return;
                     }
-                    if (!h.isEmpty()) saveAndConnect(h, p);
+                    if (p < 1 || p > 65535) {
+                        Toast.makeText(this, "端口必须在 1-65535 之间", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String t = tokenInput.getText().toString().trim();
+                    if (!h.isEmpty()) saveAndConnect(h, p, t);
                 })
                 .setNegativeButton("取消", null)
                 .create();
 
         scanBtn.setOnClickListener(v -> {
             scanBtn.setText("搜索中...");
+            scanBtn.setEnabled(false);
+            hostsContainer.removeAllViews();
+            hostsContainer.setVisibility(View.GONE);
             DiscoveryClient.discoverAsync(18192, hosts -> ui.post(() -> {
+                if (isFinishing() || isDestroyed() || replacedByNewInstance || !dialog.isShowing()) return;
                 scanBtn.setText("自动搜索电脑");
+                scanBtn.setEnabled(true);
                 if (hosts.isEmpty()) {
                     Toast.makeText(this, "未搜到局域网电脑", Toast.LENGTH_SHORT).show();
-                } else {
-                    DiscoveryClient.HostOffer first = hosts.get(0);
-                    ipInput.setText(first.host);
-                    portInput.setText(String.valueOf(first.port));
-                    Toast.makeText(this, "已找到: " + first.name, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                hostsContainer.setVisibility(View.VISIBLE);
+                for (DiscoveryClient.HostOffer offer : hosts) {
+                    TextView row = new TextView(this);
+                    row.setText("● " + offer.name + "  (" + offer.host + ":" + offer.port + ")");
+                    row.setTextColor(Color.WHITE);
+                    row.setTextSize(12.5f);
+                    row.setSingleLine(true);
+                    row.setEllipsize(TextUtils.TruncateAt.END);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setBackground(cardBg(Color.parseColor("#1E3A5F"), 8, true));
+                    row.setPadding(dp(8), dp(8), dp(8), dp(8));
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rLp.bottomMargin = dp(6);
+                    row.setOnClickListener(rv -> {
+                        dialog.dismiss();
+                        saveAndConnect(offer.host, offer.port, "");
+                    });
+                    hostsContainer.addView(row, rLp);
                 }
             }));
         });
@@ -3680,10 +4778,446 @@ public class MainActivity extends Activity {
             ipInput.setText("127.0.0.1");
             portInput.setText("18191");
             dialog.dismiss();
-            saveAndConnect("127.0.0.1", 18191);
+            saveAndConnect("127.0.0.1", 18191, "");
         });
 
         dialog.show();
+    }
+
+    // ---------------------------------------------------------------------
+    // Native Android app launcher (PackageManager backed)
+    // ---------------------------------------------------------------------
+
+    /** Hidden entries without a LAUNCHER activity: explicit package -> activity
+     *  mappings for the UIs that actually work on this device. */
+    private static final String[][] EXTRA_HIDDEN_APPS = new String[][]{
+            // LX04 封装的米家设备页（语音音箱壳内的 smart home 面板）
+            {"com.xiaomi.micolauncher", "com.xiaomi.micolauncher.module.miot.MiotMainActivity", "米家"},
+    };
+
+    /** Scan the launcher activities installed on this device. */
+    private void refreshLocalApps(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && !localApps.isEmpty() && now - localAppsTs < 60000L) return;
+        localApps.clear();
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            Intent main = new Intent(Intent.ACTION_MAIN, null);
+            main.addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> ris = pm.queryIntentActivities(main, 0);
+            final String selfPkg = getPackageName();
+            for (ResolveInfo ri : ris) {
+                if (ri == null || ri.activityInfo == null) continue;
+                DeviceApp app = new DeviceApp();
+                app.pkg = ri.activityInfo.packageName == null ? "" : ri.activityInfo.packageName;
+                app.activity = ri.activityInfo.name == null ? "" : ri.activityInfo.name;
+                if (app.pkg.isEmpty() || app.pkg.equals(selfPkg) || app.activity.isEmpty()) continue;
+                String key = app.pkg + "/" + app.activity;
+                if (!seen.add(key)) continue;
+                CharSequence cs = ri.loadLabel(pm);
+                app.label = cs == null ? app.pkg : cs.toString().trim();
+                if (app.label.isEmpty()) app.label = app.pkg;
+                localApps.add(app);
+            }
+            // Hidden entries (no LAUNCHER category): fixed package/activity/label rows.
+            for (String[] hidden : EXTRA_HIDDEN_APPS) {
+                String pkg = hidden[0], act = hidden[1], label = hidden[2];
+                if (pkg.equals(selfPkg)) continue;
+                try {
+                    android.content.pm.PackageInfo pi = pm.getPackageInfo(pkg, 0);
+                    if (pi == null || pi.applicationInfo == null) continue;
+                    if (pm.getLaunchIntentForPackage(pkg) != null && !pkg.equals("com.xiaomi.micolauncher")) {
+                        // package has a real launcher entry already; skip unless it's
+                        // micolauncher whose home is not the mijia page
+                        continue;
+                    }
+                    DeviceApp app = new DeviceApp();
+                    app.pkg = pkg;
+                    app.activity = act;
+                    app.label = label;
+                    app.bundledIcon = true;
+                    localApps.add(app);
+                } catch (Exception ignored) {
+                }
+            }
+            Collections.sort(localApps, (a, b) -> a.label.compareToIgnoreCase(b.label));
+            localAppsTs = now;
+        } catch (Exception ignored) {
+        }
+    }
+
+    private JSONArray buildDeviceAppsJson() {
+        refreshLocalApps(false);
+        JSONArray arr = new JSONArray();
+        try {
+            for (DeviceApp app : localApps) {
+                JSONObject o = new JSONObject();
+                o.put("package", app.pkg);
+                o.put("activity", app.activity);
+                o.put("label", app.label);
+                arr.put(o);
+            }
+        } catch (Exception ignored) {
+        }
+        return arr;
+    }
+
+    private void openAppDrawer() {
+        refreshLocalApps(true);
+        if (localApps.isEmpty()) {
+            showFeedback("未找到可启动的应用");
+            return;
+        }
+        appDrawerMode = true;
+        fullscreenMediaMode = false;
+        flipClockMode = false;
+        renderCurrentView();
+    }
+
+    private void closeAppDrawer() {
+        if (!appDrawerMode) return;
+        appDrawerMode = false;
+        renderCurrentView();
+    }
+
+    private void launchLocalApp(String pkg, String activity) {
+        android.util.Log.i("DroidDeckDrawer", "launchLocalApp " + pkg + " act=" + activity);
+        if (pkg == null || pkg.trim().isEmpty()) {
+            showFeedback("应用包名为空");
+            return;
+        }
+        // Hidden system activities are not exported (e.g. 米家): launch via root helper.
+        // Keep DroidDeck alive in the background (with userExit=true so reFrontCheck does not
+        // pull us back over the app, and HomeGuardService pinned so guard=1 won't cold-restart us).
+        // Pressing HOME returns to DroidDeck immediately and clears userExit in onWindowFocusChanged.
+        if (activity != null && !activity.trim().isEmpty()) {
+            userExit = true;
+            if (appDrawerMode) {
+                appDrawerMode = false;
+                renderCurrentView();
+            }
+            showFeedback("正在启动 · " + (labelForPkg(pkg)));
+            sendHelperCommandAsync(pkg, activity, null);
+            return;
+        }
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            Intent intent = pm.getLaunchIntentForPackage(pkg.trim());
+            if (intent == null) {
+                showFeedback("无法启动 · " + pkg);
+                return;
+            }
+            userExit = true;
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            userExit = false;
+            showFeedback("启动失败 · " + (e.getMessage() != null ? e.getMessage() : pkg));
+        }
+    }
+
+    /** Try the root helper daemon on 127.0.0.1:18199 (installed by the PC via adb:
+     *  /data/local/tmp/miot_helper.sh, runs `am start` as root). */
+    private boolean launchViaLocalHelper(String pkg, String activity) {
+        try {
+            java.net.Socket sock = new java.net.Socket();
+            sock.connect(new java.net.InetSocketAddress("127.0.0.1", 18199), 800);
+            sock.setSoTimeout(4000);
+            java.io.OutputStream out = sock.getOutputStream();
+            java.io.BufferedReader in = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(sock.getInputStream()));
+            out.write((pkg + "|" + (activity != null ? activity : "") + "\n").getBytes("UTF-8"));
+            out.flush();
+            String resp = in.readLine();
+            sock.close();
+            if ("OK".equals(resp)) {
+                showFeedback("已启动 · " + pkg);
+                return true;
+            }
+        } catch (Exception ignored) {
+            // helper not running (PC didn't install it / device rebooted) → fall through
+        }
+        return false;
+    }
+
+    private String labelForPkg(String pkg) {
+        for (DeviceApp a : localApps) {
+            if (a.pkg != null && a.pkg.equals(pkg)) return a.label;
+        }
+        return pkg;
+    }
+
+    /** Fire-and-forget helper send on a worker thread: returns immediately so the UI
+     *  feels instant (the launched app covers the screen on success anyway). */
+    private void sendHelperCommandAsync(String pkg, String activity, Runnable onSent) {
+        final String fPkg = pkg != null ? pkg.trim() : "";
+        final String fAct = activity != null ? activity.trim() : "";
+        if (!fPkg.matches("[a-zA-Z0-9._]+") || !fAct.matches("[a-zA-Z0-9._$]+")) {
+            ui.post(() -> {
+                userExit = false;
+                showFeedback("应用参数无效");
+            });
+            return;
+        }
+        new Thread(() -> {
+            boolean ok = false;
+            for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+                java.net.Socket sock = null;
+                try {
+                    if (attempt > 0) Thread.sleep(300);
+                    sock = new java.net.Socket();
+                    sock.connect(new java.net.InetSocketAddress("127.0.0.1", 18199), 1500);
+                    sock.setSoTimeout(4000);
+                    java.io.OutputStream out = sock.getOutputStream();
+                    out.write((fPkg + "|" + fAct + "\n").getBytes("UTF-8"));
+                    out.flush();
+                    java.io.BufferedReader in = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(sock.getInputStream()));
+                    String resp = in.readLine();
+                    ok = "OK".equals(resp);
+                } catch (Exception ignored) {
+                } finally {
+                    if (sock != null) {
+                        try { sock.close(); } catch (Exception ignored) {}
+                    }
+                }
+            }
+            final boolean sent = ok;
+            if (onSent != null) ui.post(() -> { if (sent) onSent.run(); });
+            if (!sent) {
+                ui.post(() -> {
+                    userExit = false;
+                    try {
+                        java.io.FileWriter fw = new java.io.FileWriter("/data/local/tmp/droiddeck_guard", false);
+                        fw.write("1");
+                        fw.close();
+                    } catch (Exception ignored) {
+                    }
+                    showFeedback("启动失败 · helper 不可达");
+                    renderCurrentView();
+                });
+            }
+        }, "HelperLaunch").start();
+    }
+
+    /** Ask the PC server to start a device activity via ADB (shell can bypass
+     *  the exported check that blocks normal third-party launches). */
+    private void requestServerLaunch(String pkg, String activity) {
+        if (!connected || ws == null) {
+            showFeedback("启动失败 · 需要电脑端在线 (ADB)");
+            return;
+        }
+        try {
+            JSONObject m = new JSONObject();
+            m.put("type", "launch_app");
+            m.put("package", pkg);
+            m.put("activity", activity != null ? activity : "");
+            ws.sendText(m.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private Bitmap loadLocalAppIcon(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return null;
+        if (localAppIcons.containsKey(pkg)) return localAppIcons.get(pkg);
+        Bitmap bmp = null;
+        try {
+            Drawable d = getPackageManager().getApplicationIcon(pkg);
+            if (d != null) {
+                int sz = dp(56);
+                bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888);
+                Canvas cv = new Canvas(bmp);
+                d.setBounds(0, 0, sz, sz);
+                d.draw(cv);
+            }
+        } catch (Exception ignored) {
+        }
+        localAppIcons.put(pkg, bmp);
+        return bmp;
+    }
+
+    /** Full-screen app grid. */
+    private void renderAppDrawer() {
+        gridHost.removeAllViews();
+        clearBindings();
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackgroundColor(Color.parseColor("#0B0B0E"));
+        wrap.setPadding(dp(8), dp(5), dp(8), dp(7));
+        wrap.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(24)));
+        View back = makeTopPill("‹ 返回", v -> closeAppDrawer());
+        head.addView(back);
+        TextView title = new TextView(this);
+        title.setText("应用列表 · " + (localApps.isEmpty() ? "0" : String.valueOf(localApps.size())) + " 个");
+        title.setTextColor(Color.parseColor("#A1A1AA"));
+        title.setTextSize(11);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setPadding(dp(8), 0, 0, 0);
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        head.addView(title);
+        wrap.addView(head);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(rows);
+
+        final int cols = 5;
+        LinearLayout row = null;
+        for (int i = 0; i < localApps.size(); i++) {
+            if (i % cols == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER);
+                rows.addView(row, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+            row.addView(buildAppDrawerCell(localApps.get(i)), cellParams(cols));
+        }
+        // Fill the last row so cells stay aligned
+        if (row != null) {
+            int filled = localApps.size() % cols;
+            if (filled != 0) {
+                for (int i = filled; i < cols; i++) {
+                    View spacer = new View(this);
+                    row.addView(spacer, cellParams(cols));
+                }
+            }
+        }
+        wrap.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        gridHost.addView(wrap);
+        refreshLiveMetrics();
+    }
+
+    private LinearLayout.LayoutParams cellParams(int cols) {
+        return new LinearLayout.LayoutParams(0, dp(84), 1f);
+    }
+
+    private View buildAppDrawerCell(DeviceApp app) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER);
+        cell.setPadding(dp(2), dp(4), dp(2), dp(4));
+
+        View iconSlot;
+        android.graphics.drawable.Drawable bundled = null;
+        if (app.bundledIcon && app.label != null && app.label.startsWith("米家")) {
+            bundled = getResources().getDrawable(R.drawable.ic_mijia);
+        }
+        if (bundled != null) {
+            ImageView iv = new ImageView(this);
+            iv.setImageDrawable(bundled);
+            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            iconSlot = iv;
+        } else {
+            Bitmap bmp = loadLocalAppIcon(app.pkg);
+            if (bmp != null) {
+                ImageView iv = new ImageView(this);
+                iv.setImageBitmap(bmp);
+                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                iconSlot = iv;
+            } else {
+                iconSlot = new BentoWidgets.VectorIconView(this, "apps", Color.parseColor("#A1A1AA"));
+            }
+        }
+        cell.addView(iconSlot, new LinearLayout.LayoutParams(dp(60), dp(60)));
+
+        TextView lbl = new TextView(this);
+        lbl.setText(app.label);
+        lbl.setTextColor(Color.parseColor("#D4D4D8"));
+        lbl.setTextSize(9.5f);
+        lbl.setGravity(Gravity.CENTER);
+        lbl.setSingleLine(true);
+        lbl.setEllipsize(TextUtils.TruncateAt.END);
+        lbl.setPadding(0, dp(2), 0, 0);
+        cell.addView(lbl, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        cell.setOnClickListener(v -> {
+            android.util.Log.i("DroidDeckDrawer", "click " + app.pkg);
+            launchLocalApp(app.pkg, app.activity);
+        });
+        return cell;
+    }
+
+    /** Dedicated launcher widget card; with app_package set it launches that app,
+     *  otherwise it opens the full app drawer. */
+    private View buildAppLauncherCard(DeckModels.ButtonItem b) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER);
+        card.setBackground(cardBg(safeColor(b.color, "#18181C"), 16, true));
+        card.setPadding(dp(6), dp(8), dp(6), dp(8));
+
+        final String pkg = b.appPackage != null ? b.appPackage.trim() : "";
+        final ImageView iconView;
+        android.graphics.drawable.Drawable bundledCard = null;
+        if (!pkg.isEmpty() && (pkg.equals("com.xiaomi.micolauncher") || pkg.equals("com.xiaomi.smarthome"))) {
+            // 米家 hidden entries get the bundled mijia glyph unless another card already
+            // customized an image; distinguish by label
+            if (b.label != null && b.label.startsWith("米家")) {
+                bundledCard = getResources().getDrawable(R.drawable.ic_mijia);
+            }
+        }
+        if (!pkg.isEmpty()) {
+            Bitmap bmp = (bundledCard != null) ? null : loadLocalAppIcon(pkg);
+            final ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            if (bundledCard != null) {
+                iv.setImageDrawable(bundledCard);
+            } else if (bmp != null) {
+                iv.setImageBitmap(bmp);
+            } else if (!b.iconImage.isEmpty() && customIcons.containsKey(b.iconImage)) {
+                iv.setImageBitmap(customIcons.get(b.iconImage));
+            } else {
+                iv.setImageBitmap(null);
+            }
+            int sz = dp(56);
+            card.addView(iv, new LinearLayout.LayoutParams(sz, sz));
+            iconView = iv;
+        } else {
+            BentoWidgets.VectorIconView v = new BentoWidgets.VectorIconView(this, "apps", Color.WHITE);
+            int sz = dp(38);
+            card.addView(v, new LinearLayout.LayoutParams(sz, sz));
+            iconView = null;
+        }
+
+        TextView lbl = new TextView(this);
+        lbl.setText(!b.label.isEmpty() ? b.label : (pkg.isEmpty() ? "应用" : pkg));
+        lbl.setTextColor(Color.WHITE);
+        lbl.setTextSize(11f);
+        lbl.setTypeface(Typeface.DEFAULT_BOLD);
+        lbl.setGravity(Gravity.CENTER);
+        lbl.setSingleLine(true);
+        lbl.setEllipsize(TextUtils.TruncateAt.END);
+        lbl.setPadding(0, dp(5), 0, 0);
+        card.addView(lbl);
+
+        attachSpringTap(card, () -> {
+            if ("local:connect".equals(pkg)) {
+                showConnectDialog();
+                return;
+            }
+            if (pkg.isEmpty()) {
+                openAppDrawer();
+            } else {
+                launchLocalApp(pkg, b.appActivity);
+            }
+        });
+        return card;
     }
 
     private int safeColor(String hex, String fallbackHex) {

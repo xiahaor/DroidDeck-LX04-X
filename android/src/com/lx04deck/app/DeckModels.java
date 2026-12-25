@@ -48,6 +48,8 @@ public class DeckModels {
                             b.subtitle = bObj.optString("subtitle", "");
                             b.icon = bObj.optString("icon", "sparkles");
                             b.iconImage = bObj.optString("icon_image", "");
+                            b.appPackage = bObj.optString("app_package", "");
+                            b.appActivity = bObj.optString("app_activity", "");
                             b.color = bObj.optString("color", "#16161A");
                             b.accent = bObj.optString("accent", "#22C55E");
                             b.agentView = bObj.optString("agentView", "auto");
@@ -55,6 +57,11 @@ public class DeckModels {
                             b.agentUnit = bObj.optString("agentUnit", "auto");
                             b.agentRate = bObj.optDouble("agentRate", 1.0);
                             b.agentLink = bObj.optBoolean("agentLink", true);
+                            JSONObject actObj = bObj.optJSONObject("action");
+                            if (actObj != null) {
+                                b.actionKind = actObj.optString("kind", "");
+                                b.actionValue = actObj.optString("value", "");
+                            }
                             JSONArray metArr = bObj.optJSONArray("metrics");
                             if (metArr != null) {
                                 for (int k = 0; k < metArr.length(); k++) {
@@ -93,6 +100,8 @@ public class DeckModels {
         public String subtitle;
         public String icon;
         public String iconImage = "";
+        public String appPackage = "";
+        public String appActivity = "";
         public String color;
         public String accent;
         public String agentView = "auto";
@@ -100,6 +109,8 @@ public class DeckModels {
         public String agentUnit = "auto";
         public double agentRate = 1.0;
         public boolean agentLink = true;
+        public String actionKind = "";
+        public String actionValue = "";
         public List<String> metrics = new ArrayList<>();
     }
 

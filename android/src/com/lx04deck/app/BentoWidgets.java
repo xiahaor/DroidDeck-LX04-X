@@ -315,6 +315,14 @@ public class BentoWidgets {
                     c.drawPath(p, paint);
                     break;
                 }
+                case "apps": {
+                    int rr = Math.round(2.4f * u);
+                    c.drawRoundRect(new RectF(4 * u, 4 * u, 10.5f * u, 10.5f * u), rr, rr, paint);
+                    c.drawRoundRect(new RectF(13.5f * u, 4 * u, 20 * u, 10.5f * u), rr, rr, paint);
+                    c.drawRoundRect(new RectF(4 * u, 13.5f * u, 10.5f * u, 20 * u), rr, rr, paint);
+                    c.drawRoundRect(new RectF(13.5f * u, 13.5f * u, 20 * u, 20 * u), rr, rr, paint);
+                    break;
+                }
                 case "timer": {
                     c.drawLine(9 * u, 3 * u, 15 * u, 3 * u, paint);
                     c.drawCircle(12 * u, 14 * u, 7.5f * u, paint);
@@ -440,6 +448,9 @@ public class BentoWidgets {
             void onCommit(int value);
         }
 
+        private static volatile boolean anyDragging = false;
+        public static boolean isAnyDragging() { return anyDragging; }
+
         private int value = 50;
         private boolean dragging = false;
         private final boolean horizontal;
@@ -494,7 +505,7 @@ public class BentoWidgets {
 
         @Override
         public boolean onTouchEvent(MotionEvent ev) {
-            getParent().requestDisallowInterceptTouchEvent(true);
+            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
             int action = ev.getActionMasked();
             float ratio;
             if (horizontal) {
@@ -513,6 +524,7 @@ public class BentoWidgets {
 
             if (action == MotionEvent.ACTION_DOWN) {
                 dragging = true;
+                anyDragging = true;
                 lastRatio = ratio;
                 exciteWake(ratio);
                 value = nextVal;
@@ -535,12 +547,22 @@ public class BentoWidgets {
                 return true;
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 dragging = false;
+                anyDragging = false;
                 value = nextVal;
                 postInvalidateOnAnimation();
                 if (listener != null) listener.onCommit(value);
                 return true;
             }
             return super.onTouchEvent(ev);
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            if (dragging) {
+                dragging = false;
+                anyDragging = false;
+            }
+            super.onDetachedFromWindow();
         }
 
         @Override
