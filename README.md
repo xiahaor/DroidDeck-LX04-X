@@ -19,7 +19,7 @@
 
 - **Linux 完整移植 & 无头服务器原生支持（`pc/platforms/`）**：支持桌面环境（PipeWire/PulseAudio 音量、MPRIS 媒体与歌词、`uinput`/XTEST 快捷键、D-Bus `BecomeMonitor` 通知、GPU/系统监控、`.desktop` 启动与图标提取、单实例锁）以及**无图形界面（Headless）服务器模式**——自动降级不可用桌面能力，把 LX04 变成轻量级服务器监控副屏。
 - **一键安装脚本（[`setup.sh`](setup.sh)）**：自动识别发行版（Arch/EndeavourOS、Ubuntu/Debian、Fedora）、会话（Wayland/X11/Headless）与桌面环境；交互确认后安装系统包、`pc/.venv`、GNOME 扩展、最小权限 `/dev/uinput` udev 规则、开机自启 / `systemd --user` 服务，并支持 `--with-device` 部署 APK 与守护脚本。
-- **LX04 离线模式完善**：本地持久化 `kiosk_mode` / 天气 / AI 余额 / 音量；离线整分对齐时钟（含翻页时钟）；离线 25 分钟番茄钟；离线音量直接读 `AudioManager.STREAM_MUSIC`；离线静音适配 LX04 `[1..20]` 音量范围且兼容标准安卓设备。
+- **LX04 离线模式完善**：**无需连接电脑即可离线启动本地安卓应用（含米家等未导出系统界面，经本机 root helper 代理）**；持久化 `kiosk_mode` / 天气 / AI 余额 / 音量；离线整分对齐时钟（含翻页时钟）；离线 25 分钟番茄钟；离线音量直接读 `AudioManager.STREAM_MUSIC`；离线静音适配 LX04 `[1..20]` 音量范围且兼容标准安卓设备；离线熄屏与导航键。
 - **电脑 + 本机双源媒体控制**：直连 `MICO AudioPlayerService` 控制小爱本机音乐；仪表盘与 4 套全屏皮肤均提供大号「电脑 / 本机」切换按钮，支持边缘触发自动切换（双播时优先电脑）。
 - **后台常驻与上划手势拦截**：采用方案 A 后台保活（退出时真释放进程），搭配单实例 [`android/droiddeck_helper.sh`](android/droiddeck_helper.sh) 与事件驱动 `logcat` 监听（`~0%` CPU）拦截 `MicoLauncher` 底部上划，并支持以 root 代理启动米家等非导出系统应用。
 - **局域网免 Token 与连接重设计**：支持 `trust_lan`（家庭局域网免填 Token，可选关闭）、广播主机名、USB 有线直连自动建立 `adb reverse`（规避 ADB 37 双连接 bug）。
@@ -94,13 +94,17 @@ python -m venv .venv
 
 ### 安卓端（LX04）
 
-- Linux 下直接运行 `./setup.sh --with-device`（双连接时优先选 USB，可用 `ADB_SERIAL` 指定）。
-- 手动重新构建 APK：
+- **推荐方式（直接使用 Release 预编译包）**：前往 [Releases](https://github.com/xiahaor/DroidDeck-LX04-X/releases/latest) 下载 `DroidDeck.apk` 放到 `dist/DroidDeck.apk`，然后运行：
+  ```bash
+  ./setup.sh --with-device   # 自动校验 userdebug/root、安装 APK（保留默认桌面）、部署 helper 与 USB 反向通道
+  ```
+  （双连接时优先选 USB，可用 `ADB_SERIAL` 指定；也可直接 `adb -s <serial> install -r DroidDeck.apk` 手动安装。）
+- 打开音箱端 DroidDeck → 点右上角「连」→ 点击「自动搜索电脑」或「USB 有线直连」。
+- **备用（开发者从源码手动构建 APK）**：
   ```bash
   cd android
   JAVA_HOME="$PWD/../.android-sdk/jdk-17.0.21.1+2" ANDROID_SDK_ROOT="$PWD/../.android-sdk/sdk" ./build_apk.sh
   ```
-- 打开音箱端 DroidDeck → 点右上角「连」→ 点击「自动搜索电脑」或「USB 有线直连」。
 
 > 若要在公共 Wi-Fi 使用，建议在控制台关闭 `trust_lan` 并启用 Token 验证（WebUI 支持 `?token=<令牌>` 启动）。
 
