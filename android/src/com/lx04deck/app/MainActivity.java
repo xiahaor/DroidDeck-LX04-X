@@ -306,6 +306,7 @@ public class MainActivity extends Activity {
         });
         micoRemoteMedia.start();
         LocalAdbBootstrap.ensureAsync(false);
+        registerVolumeReceiver();
         ui.postDelayed(localClockTick, Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L)));
         ui.postDelayed(localLyricTick, 600L);
 
@@ -344,6 +345,30 @@ public class MainActivity extends Activity {
     private android.media.session.MediaController micoController = null;
     private boolean micoBrowserConnecting = false;
     private MicoRemoteMediaClient micoRemoteMedia = null;
+    private android.content.BroadcastReceiver volumeReceiver = null;
+
+    private void registerVolumeReceiver() {
+        if (volumeReceiver != null) return;
+        volumeReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(android.content.Context context, Intent intent) {
+                if (isFinishing() || isDestroyed() || replacedByNewInstance) return;
+                int streamType = intent != null ? intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1) : -1;
+                if (streamType == -1 || streamType == android.media.AudioManager.STREAM_MUSIC) {
+                    ui.post(() -> {
+                        if (!isFinishing() && !isDestroyed() && !replacedByNewInstance) {
+                            refreshLiveMetrics();
+                        }
+                    });
+                }
+            }
+        };
+        try {
+            android.content.IntentFilter filter = new android.content.IntentFilter("android.media.VOLUME_CHANGED_ACTION");
+            registerReceiver(volumeReceiver, filter);
+        } catch (Exception ignored) {
+        }
+    }
 
     private final Runnable localLyricTick = new Runnable() {
         @Override
@@ -667,6 +692,13 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(localClockTick);
         ui.removeCallbacks(localLyricTick);
         ui.removeCallbacks(localPomoTick);
+        if (volumeReceiver != null) {
+            try {
+                unregisterReceiver(volumeReceiver);
+            } catch (Exception ignored) {
+            }
+            volumeReceiver = null;
+        }
         if (micoRemoteMedia != null) {
             micoRemoteMedia.stop();
             micoRemoteMedia = null;
@@ -1008,6 +1040,20 @@ public class MainActivity extends Activity {
         tv.setLayoutParams(lp);
         tv.setOnClickListener(listener);
         return tv;
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP
+                || keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN
+                || keyCode == android.view.KeyEvent.KEYCODE_VOLUME_MUTE) {
+            ui.postDelayed(() -> {
+                if (!isFinishing() && !isDestroyed() && !replacedByNewInstance) {
+                    refreshLiveMetrics();
+                }
+            }, 80L);
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     @Override

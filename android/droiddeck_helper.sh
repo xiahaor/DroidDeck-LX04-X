@@ -8,6 +8,7 @@
 STATE=/data/local/tmp/droiddeck_guard
 ALLOWED=/data/local/tmp/droiddeck_allowed
 PIDFILE=/data/local/tmp/droiddeck_helper.pid
+LAUNCH_TS=/data/local/tmp/droiddeck_last_launch
 
 # Single-instance guard: avoid stacking duplicate watcher loops
 if [ -f "$PIDFILE" ]; then
@@ -44,14 +45,33 @@ echo 1 > $STATE   # 1 = guard enabled; the app writes 0 before a deliberate exit
 touch $ALLOWED && chmod 666 $STATE $ALLOWED   # app uid 需要写这两个文件
 
 (
-  # Option A keep-alive: guard=1 keeps DroidDeck alive (process dead -> relaunch)
+  # Option A keep-alive: guard=1 keeps DroidDeck alive when on Home/fallback,
+  # but yields while the user is actively inside another app (e.g. Mi Home MiotMainActivity,
+  # which force-stops com.lx04deck.app on entry).
   while true; do
     G=$(cat $STATE 2>/dev/null)
     if [ "$G" = "1" ]; then
       PID=$(toybox pidof com.lx04deck.app 2>/dev/null)
       if [ -z "$PID" ]; then
-        am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.lx04deck.app/.MainActivity >/dev/null 2>&1
-        sleep 0.6
+        SHOULD_RELAUNCH=1
+        LAST_L=$(cat "$LAUNCH_TS" 2>/dev/null || echo 0)
+        NOW_S=$(date +%s 2>/dev/null || echo 0)
+        DIFF_L=$((NOW_S - LAST_L))
+        if [ "$LAST_L" -gt 0 ] && [ "$DIFF_L" -ge 0 ] && [ "$DIFF_L" -lt 3 ]; then
+          SHOULD_RELAUNCH=0
+        else
+          RESUMED=$(dumpsys activity activities 2>/dev/null | grep -m1 "mResumedActivity")
+          case "$RESUMED" in
+            ""|*"com.xiaomi.micolauncher/.Launcher"*|*"com.xiaomi.micolauncher/com.xiaomi.micolauncher.Launcher"*|*"module.lockscreen.LockScreenActivity"*|*"com.xiaomi.mico.fallbackhome"*)
+              SHOULD_RELAUNCH=1 ;;
+            *)
+              SHOULD_RELAUNCH=0 ;;
+          esac
+        fi
+        if [ "$SHOULD_RELAUNCH" = "1" ]; then
+          am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.lx04deck.app/.MainActivity >/dev/null 2>&1
+          sleep 0.6
+        fi
       fi
     fi
     sleep 0.3
@@ -137,6 +157,9 @@ while true; do
     case "$act" in
       -*|*[!a-zA-Z0-9._\$]*) echo "ERR bad act"; exit 0 ;;
     esac
+    if [ "$pkg" != "com.lx04deck.app" ]; then
+      date +%s > /data/local/tmp/droiddeck_last_launch 2>/dev/null
+    fi
     am start -n "$pkg/$act" >/dev/null 2>&1 && echo OK || echo ERR "am start failed"
   ' &
   NC_PID=$!
