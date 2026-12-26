@@ -2539,7 +2539,7 @@ public class MainActivity extends Activity {
         lyricNext.setText("");
         lyricNext.setTextColor(Color.parseColor("#99E4E4E7"));
         lyricNext.setTextSize(12.5f);
-        lyricNext.setSingleLine(true);
+        lyricNext.setMaxLines(2);
         lyricNext.setEllipsize(TextUtils.TruncateAt.END);
         lyricNext.setPadding(0, dp(5), 0, 0);
         lyricBox.addView(lyricNext);

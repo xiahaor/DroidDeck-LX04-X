@@ -62,6 +62,7 @@ final class MicoRemoteMediaClient {
     private static final int MAX_COVER_PX = 256;
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
+    private static final long INCOMPLETE_RETRY_COOLDOWN_MS = 30L * 60L * 1000L;
     private static final int CACHE_SCHEMA_VERSION = 4;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
     private static final Pattern PART_NUM_PAT = Pattern.compile("(?:\\bpart|\\bpt|\\bvol|第)[\\s.\\-_]*([0-9]+|[ivx]+)(?![a-z0-9])");
@@ -360,6 +361,7 @@ final class MicoRemoteMediaClient {
         workerThread = new HandlerThread("DDMicoRemoteMedia");
         workerThread.start();
         worker = new Handler(workerThread.getLooper());
+        worker.post(this::purgeOutdatedCacheEntries);
         worker.post(pollTask);
     }
 
@@ -511,6 +513,7 @@ final class MicoRemoteMediaClient {
                 cachedLookupLyrics = Collections.emptyList();
                 // 1) Check local disk cache first (<10ms, works offline for previously played songs)
                 DiskCacheEntry disk = loadDiskCache(lookupKey);
+                boolean needNetwork = (disk == null);
                 if (disk != null) {
                     cachedLookupDurMs = disk.durationMs;
                     cachedLookupLyrics = disk.lyrics;
@@ -519,26 +522,40 @@ final class MicoRemoteMediaClient {
                         cachedLookupColor = extractAccentHex(disk.coverBitmap, "#1D4ED8");
                         cachedLookupCoverId = "mico_cache:" + lookupKey;
                     }
+                    boolean incomplete = (disk.coverBitmap == null || disk.lyrics.isEmpty());
+                    long nowMs = System.currentTimeMillis();
+                    if (incomplete && nowMs - disk.lastTryMs >= INCOMPLETE_RETRY_COOLDOWN_MS) {
+                        needNetwork = true;
+                    }
                     Log.i(TAG, "disk cache hit durMs=" + disk.durationMs
                             + " hasCover=" + (disk.coverBitmap != null)
-                            + " lyricLines=" + disk.lyrics.size());
-                } else {
+                            + " lyricLines=" + disk.lyrics.size()
+                            + (needNetwork ? " (retrying incomplete)" : ""));
+                }
+                if (needNetwork) {
                     CoverLookupResult res = lookupCoverAndDuration(title, artist);
+                    long mergedDur = cachedLookupDurMs;
+                    List<LyricLine> mergedLyrics = cachedLookupLyrics;
+                    Bitmap mergedBmp = cachedLookupBitmap;
                     if (res != null) {
-                        cachedLookupDurMs = res.durationMs;
-                        if (res.lyrics != null) cachedLookupLyrics = res.lyrics;
-                        Bitmap fetched = null;
-                        if (res.coverUrl != null && !res.coverUrl.isEmpty()) {
-                            fetched = fetchCoverBitmap(res.coverUrl, res.referer);
+                        if (mergedDur <= 0L && res.durationMs > 0L) mergedDur = res.durationMs;
+                        if (mergedLyrics.isEmpty() && res.lyrics != null && !res.lyrics.isEmpty()) {
+                            mergedLyrics = res.lyrics;
+                        }
+                        if (mergedBmp == null && res.coverUrl != null && !res.coverUrl.isEmpty()) {
+                            Bitmap fetched = fetchCoverBitmap(res.coverUrl, res.referer);
                             if (fetched != null) {
-                                cachedLookupBitmap = fetched;
+                                mergedBmp = fetched;
                                 cachedLookupColor = extractAccentHex(fetched, "#1D4ED8");
                                 cachedLookupCoverId = "mico_lookup:" + lookupKey;
                             }
                         }
-                        if (fetched != null || !res.lyrics.isEmpty() || res.durationMs > 0) {
-                            saveDiskCache(lookupKey, res.durationMs, res.lyrics, fetched);
-                        }
+                    }
+                    cachedLookupDurMs = mergedDur;
+                    cachedLookupLyrics = mergedLyrics;
+                    cachedLookupBitmap = mergedBmp;
+                    if (mergedBmp != null || !mergedLyrics.isEmpty() || mergedDur > 0L) {
+                        saveDiskCache(lookupKey, mergedDur, mergedLyrics, mergedBmp);
                     }
                 }
             }
@@ -639,11 +656,44 @@ final class MicoRemoteMediaClient {
         final long durationMs;
         final List<LyricLine> lyrics;
         final Bitmap coverBitmap;
+        final long lastTryMs;
 
-        DiskCacheEntry(long durationMs, List<LyricLine> lyrics, Bitmap coverBitmap) {
+        DiskCacheEntry(long durationMs, List<LyricLine> lyrics, Bitmap coverBitmap, long lastTryMs) {
             this.durationMs = durationMs;
             this.lyrics = lyrics != null ? lyrics : Collections.emptyList();
             this.coverBitmap = coverBitmap;
+            this.lastTryMs = lastTryMs;
+        }
+    }
+
+    private void purgeOutdatedCacheEntries() {
+        try {
+            File dir = getCacheDir();
+            File[] files = dir.listFiles();
+            if (files == null || files.length == 0) return;
+            int removed = 0;
+            for (File f : files) {
+                String name = f.getName();
+                if (!name.endsWith(".json")) continue;
+                boolean outdated = false;
+                try {
+                    JSONObject obj = new JSONObject(readFileString(f));
+                    if (obj.optInt("v", 1) < CACHE_SCHEMA_VERSION) outdated = true;
+                } catch (Exception ignored) {
+                    outdated = true;
+                }
+                if (outdated) {
+                    String base = name.substring(0, name.length() - 5);
+                    if (f.delete()) removed++;
+                    File img = new File(dir, base + ".jpg");
+                    if (img.isFile() && img.delete()) removed++;
+                }
+            }
+            if (removed > 0) {
+                Log.i(TAG, "purged outdated disk cache files=" + removed);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "disk cache purge failed: " + e.getMessage());
         }
     }
 
@@ -674,9 +724,11 @@ final class MicoRemoteMediaClient {
             if (!metaFile.isFile() && !imgFile.isFile()) return null;
             long now = System.currentTimeMillis();
             long durMs = 0L;
+            long lastTryMs = 0L;
             List<LyricLine> lyrics = Collections.emptyList();
             if (metaFile.isFile()) {
                 metaFile.setLastModified(now);
+                lastTryMs = metaFile.lastModified();
                 JSONObject obj = new JSONObject(readFileString(metaFile));
                 if (obj.optInt("v", 1) < CACHE_SCHEMA_VERSION) {
                     metaFile.delete();
@@ -684,6 +736,7 @@ final class MicoRemoteMediaClient {
                     return null;
                 }
                 durMs = obj.optLong("durMs", 0L);
+                lastTryMs = obj.optLong("ts", lastTryMs);
                 JSONArray linesArr = obj.optJSONArray("lines");
                 if (linesArr != null && linesArr.length() > 0) {
                     List<LyricLine> parsed = new ArrayList<>(linesArr.length());
@@ -701,7 +754,7 @@ final class MicoRemoteMediaClient {
                 bmp = BitmapFactory.decodeFile(imgFile.getAbsolutePath());
             }
             if (bmp == null && lyrics.isEmpty() && durMs <= 0L) return null;
-            return new DiskCacheEntry(durMs, lyrics, bmp);
+            return new DiskCacheEntry(durMs, lyrics, bmp, lastTryMs);
         } catch (Exception e) {
             Log.w(TAG, "disk cache read failed: " + e.getMessage());
             return null;
@@ -715,6 +768,7 @@ final class MicoRemoteMediaClient {
             File metaFile = new File(dir, key + ".json");
             JSONObject obj = new JSONObject();
             obj.put("v", CACHE_SCHEMA_VERSION);
+            obj.put("ts", System.currentTimeMillis());
             obj.put("durMs", durMs);
             JSONArray linesArr = new JSONArray();
             if (lyrics != null) {
