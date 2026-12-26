@@ -12,6 +12,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Parcel;
+import android.os.SystemClock;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -23,6 +24,12 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Read-only client for Xiaomi MicoLauncher's IMicoRemoteService
@@ -42,6 +49,31 @@ final class MicoRemoteMediaClient {
     private static final int TX_GET_PLAYBACK_STATE = 5;
     private static final int MAX_COVER_PX = 256;
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
+    private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
+
+    static final class LyricLine {
+        final long timeMs;
+        final String text;
+
+        LyricLine(long timeMs, String text) {
+            this.timeMs = timeMs;
+            this.text = text;
+        }
+    }
+
+    static final class LyricSlice {
+        final String prev;
+        final String cur;
+        final String next;
+        final String next2;
+
+        LyricSlice(String prev, String cur, String next, String next2) {
+            this.prev = prev;
+            this.cur = cur;
+            this.next = next;
+            this.next2 = next2;
+        }
+    }
 
     interface Listener {
         void onLocalMediaUpdated();
@@ -56,9 +88,11 @@ final class MicoRemoteMediaClient {
         final String coverId;
         final String coverColor;
         final Bitmap coverBitmap;
+        final List<LyricLine> lyrics;
 
         Snapshot(String title, String artist, String album, long durationMs,
-                 int playbackState, String coverId, String coverColor, Bitmap coverBitmap) {
+                 int playbackState, String coverId, String coverColor, Bitmap coverBitmap,
+                 List<LyricLine> lyrics) {
             this.title = title;
             this.artist = artist;
             this.album = album;
@@ -67,6 +101,34 @@ final class MicoRemoteMediaClient {
             this.coverId = coverId;
             this.coverColor = coverColor;
             this.coverBitmap = coverBitmap;
+            this.lyrics = lyrics != null ? lyrics : Collections.emptyList();
+        }
+
+        boolean hasLyrics() {
+            return lyrics != null && !lyrics.isEmpty();
+        }
+
+        LyricSlice sliceAt(long posMs) {
+            if (!hasLyrics()) return new LyricSlice("", "", "", "");
+            int idx = -1;
+            for (int i = 0; i < lyrics.size(); i++) {
+                if (lyrics.get(i).timeMs <= posMs) idx = i;
+                else break;
+            }
+            if (idx < 0) {
+                return new LyricSlice(
+                        "",
+                        lyrics.get(0).text,
+                        lyrics.size() > 1 ? lyrics.get(1).text : "",
+                        lyrics.size() > 2 ? lyrics.get(2).text : ""
+                );
+            }
+            return new LyricSlice(
+                    idx > 0 ? lyrics.get(idx - 1).text : "",
+                    lyrics.get(idx).text,
+                    idx + 1 < lyrics.size() ? lyrics.get(idx + 1).text : "",
+                    idx + 2 < lyrics.size() ? lyrics.get(idx + 2).text : ""
+            );
         }
     }
 
@@ -92,6 +154,11 @@ final class MicoRemoteMediaClient {
     private Bitmap cachedLookupBitmap = null;
     private String cachedLookupColor = "#1D4ED8";
     private long cachedLookupDurMs = 0L;
+    private List<LyricLine> cachedLookupLyrics = Collections.emptyList();
+    private String posTrackKey = "";
+    private long accumulatedPosMs = 0L;
+    private long playingSinceElapsedMs = 0L;
+    private boolean posIsPlaying = false;
     private long lastBindAttemptMs = 0L;
 
     private final ServiceConnection conn = new ServiceConnection() {
@@ -141,6 +208,39 @@ final class MicoRemoteMediaClient {
 
     Snapshot getLatest() {
         return latest;
+    }
+
+    synchronized long getEstimatedPositionMs() {
+        long pos = accumulatedPosMs;
+        if (posIsPlaying && playingSinceElapsedMs > 0L) {
+            pos += Math.max(0L, SystemClock.elapsedRealtime() - playingSinceElapsedMs);
+        }
+        Snapshot s = latest;
+        if (s != null && s.durationMs > 0L && pos > s.durationMs) {
+            pos = s.durationMs;
+        }
+        return pos;
+    }
+
+    private synchronized void updatePositionClock(String trackKey, boolean playingNow) {
+        long now = SystemClock.elapsedRealtime();
+        if (!trackKey.equals(posTrackKey)) {
+            posTrackKey = trackKey;
+            accumulatedPosMs = 0L;
+            posIsPlaying = playingNow;
+            playingSinceElapsedMs = playingNow ? now : 0L;
+            return;
+        }
+        if (playingNow && !posIsPlaying) {
+            posIsPlaying = true;
+            playingSinceElapsedMs = now;
+        } else if (!playingNow && posIsPlaying) {
+            if (playingSinceElapsedMs > 0L) {
+                accumulatedPosMs += Math.max(0L, now - playingSinceElapsedMs);
+            }
+            posIsPlaying = false;
+            playingSinceElapsedMs = 0L;
+        }
     }
 
     void start() {
@@ -207,9 +307,11 @@ final class MicoRemoteMediaClient {
         int pbState = queryPlaybackState(b);
         MediaMetadata md = queryMediaMetadata(b);
         if (md == null) {
+            updatePositionClock(posTrackKey, pbState == 3);
             if (latest != null && latest.playbackState != pbState) {
                 latest = new Snapshot(latest.title, latest.artist, latest.album,
-                        latest.durationMs, pbState, latest.coverId, latest.coverColor, latest.coverBitmap);
+                        latest.durationMs, pbState, latest.coverId, latest.coverColor,
+                        latest.coverBitmap, latest.lyrics);
                 notifyUi();
             }
             if (!"null".equals(lastLogKey)) {
@@ -243,6 +345,10 @@ final class MicoRemoteMediaClient {
         String coverId = "";
         String coverColor = "#1D4ED8";
         Bitmap finalBmp = null;
+
+        String trackKey = title + "|" + artist + "|" + album;
+        updatePositionClock(trackKey, pbState == 3);
+        List<LyricLine> lyrics = Collections.emptyList();
 
         if (inlineBmp != null && !inlineBmp.isRecycled()) {
             String inlineKey = "mico_bmp:" + title + "|" + artist + "|" + inlineBmp.getWidth() + "x" + inlineBmp.getHeight();
@@ -281,9 +387,11 @@ final class MicoRemoteMediaClient {
                 cachedLookupBitmap = null;
                 cachedLookupColor = "#1D4ED8";
                 cachedLookupDurMs = 0L;
+                cachedLookupLyrics = Collections.emptyList();
                 CoverLookupResult res = lookupCoverAndDuration(title, artist);
                 if (res != null) {
                     cachedLookupDurMs = res.durationMs;
+                    if (res.lyrics != null) cachedLookupLyrics = res.lyrics;
                     if (res.coverUrl != null && !res.coverUrl.isEmpty()) {
                         Bitmap fetched = fetchCoverBitmap(res.coverUrl, res.referer);
                         if (fetched != null) {
@@ -297,6 +405,9 @@ final class MicoRemoteMediaClient {
             if (durMs <= 0 && cachedLookupDurMs > 0) {
                 durMs = cachedLookupDurMs;
             }
+            if (!cachedLookupLyrics.isEmpty()) {
+                lyrics = cachedLookupLyrics;
+            }
             if (cachedLookupBitmap != null && !cachedLookupBitmap.isRecycled()) {
                 finalBmp = cachedLookupBitmap;
                 coverColor = cachedLookupColor;
@@ -304,18 +415,19 @@ final class MicoRemoteMediaClient {
             }
         }
 
-        String logKey = title + "|" + artist + "|" + durMs + "|" + coverId + "|" + pbState;
+        String logKey = title + "|" + artist + "|" + durMs + "|" + coverId + "|" + pbState + "|" + lyrics.size();
         boolean changed = !logKey.equals(lastLogKey);
         if (changed) {
             lastLogKey = logKey;
             Log.i(TAG, "meta title=" + title + " artist=" + artist + " album=" + album
-                    + " dur=" + durMs + " pb=" + pbState + " hasCover=" + (finalBmp != null));
+                    + " dur=" + durMs + " pb=" + pbState + " hasCover=" + (finalBmp != null)
+                    + " lyricLines=" + lyrics.size());
         }
 
         Snapshot prev = latest;
         boolean snapChanged = changed || (prev == null && !title.isEmpty())
                 || (prev != null && !coverId.equals(prev.coverId));
-        latest = new Snapshot(title, artist, album, durMs, pbState, coverId, coverColor, finalBmp);
+        latest = new Snapshot(title, artist, album, durMs, pbState, coverId, coverColor, finalBmp, lyrics);
         if (snapChanged) {
             notifyUi();
         }
@@ -370,11 +482,13 @@ final class MicoRemoteMediaClient {
         final String coverUrl;
         final String referer;
         final long durationMs;
+        final List<LyricLine> lyrics;
 
-        CoverLookupResult(String coverUrl, String referer, long durationMs) {
+        CoverLookupResult(String coverUrl, String referer, long durationMs, List<LyricLine> lyrics) {
             this.coverUrl = coverUrl;
             this.referer = referer;
             this.durationMs = durationMs;
+            this.lyrics = lyrics != null ? lyrics : Collections.emptyList();
         }
     }
 
@@ -393,18 +507,26 @@ final class MicoRemoteMediaClient {
                 if (list != null && list.length() > 0) {
                     JSONObject item = list.getJSONObject(0);
                     String albummid = item.optString("albummid", "").trim();
+                    String songmid = item.optString("songmid", "").trim();
                     long durMs = item.optLong("interval", 0L) * 1000L;
-                    if (albummid.matches("[A-Za-z0-9]{1,32}")) {
-                        String cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + albummid + ".jpg";
-                        Log.i(TAG, "QQ cover hit albummid=" + albummid + " durMs=" + durMs);
-                        return new CoverLookupResult(cover, "https://y.qq.com/", durMs);
+                    String cover = albummid.matches("[A-Za-z0-9]{1,32}")
+                            ? ("https://y.gtimg.cn/music/photo_new/T002R300x300M000" + albummid + ".jpg")
+                            : "";
+                    List<LyricLine> lyrics = Collections.emptyList();
+                    if (songmid.matches("[A-Za-z0-9]{1,32}")) {
+                        lyrics = fetchQqLyrics(songmid);
+                    }
+                    if (!cover.isEmpty() || !lyrics.isEmpty() || durMs > 0) {
+                        Log.i(TAG, "QQ hit albummid=" + albummid + " songmid=" + songmid
+                                + " durMs=" + durMs + " lyricLines=" + lyrics.size());
+                        return new CoverLookupResult(cover, "https://y.qq.com/", durMs, lyrics);
                     }
                 }
             }
         } catch (Exception e) {
-            Log.w(TAG, "QQ cover lookup failed: " + e.getMessage());
+            Log.w(TAG, "QQ lookup failed: " + e.getMessage());
         }
-        // 2) Fallback: iTunes Search API
+        // 2) Fallback: iTunes Search API (cover + duration)
         try {
             String url = "https://itunes.apple.com/search?media=music&limit=1&term="
                     + URLEncoder.encode(query, "UTF-8");
@@ -419,7 +541,7 @@ final class MicoRemoteMediaClient {
                     if (!art.isEmpty()) {
                         art = art.replace("100x100bb", "300x300bb");
                         Log.i(TAG, "iTunes cover hit durMs=" + durMs);
-                        return new CoverLookupResult(art, null, durMs);
+                        return new CoverLookupResult(art, null, durMs, Collections.emptyList());
                     }
                 }
             }
@@ -427,6 +549,64 @@ final class MicoRemoteMediaClient {
             Log.w(TAG, "iTunes cover lookup failed: " + e.getMessage());
         }
         return null;
+    }
+
+    private static List<LyricLine> fetchQqLyrics(String songmid) {
+        try {
+            String url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid="
+                    + URLEncoder.encode(songmid, "UTF-8") + "&format=json&nobase64=1";
+            String body = httpGetString(url, "https://y.qq.com/");
+            if (body == null || body.isEmpty()) return Collections.emptyList();
+            JSONObject obj = new JSONObject(body);
+            String lrc = obj.optString("lyric", "");
+            if (lrc.isEmpty()) return Collections.emptyList();
+            return parseLrc(decodeHtmlEntities(lrc));
+        } catch (Exception e) {
+            Log.w(TAG, "QQ lyric fetch failed: " + e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    private static List<LyricLine> parseLrc(String lrc) {
+        List<LyricLine> out = new ArrayList<>();
+        String[] rows = lrc.split("\\r?\\n");
+        for (String row : rows) {
+            Matcher m = LRC_TIME_PAT.matcher(row);
+            List<Long> times = new ArrayList<>();
+            int lastEnd = 0;
+            while (m.find()) {
+                long min = Long.parseLong(m.group(1));
+                long sec = Long.parseLong(m.group(2));
+                String frac = m.group(3);
+                long ms = 0L;
+                if (frac != null) {
+                    if (frac.length() == 1) ms = Long.parseLong(frac) * 100L;
+                    else if (frac.length() == 2) ms = Long.parseLong(frac) * 10L;
+                    else ms = Long.parseLong(frac);
+                }
+                times.add(min * 60000L + sec * 1000L + ms);
+                lastEnd = m.end();
+            }
+            if (times.isEmpty()) continue;
+            String text = row.substring(lastEnd).trim();
+            if (text.isEmpty()) continue;
+            for (long t : times) {
+                out.add(new LyricLine(t, text));
+            }
+        }
+        Collections.sort(out, Comparator.comparingLong(a -> a.timeMs));
+        return out;
+    }
+
+    private static String decodeHtmlEntities(String s) {
+        return s.replace("&apos;", "'")
+                .replace("&#39;", "'")
+                .replace("&quot;", "\"")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&#10;", "\n")
+                .replace("&#13;", "");
     }
 
     private static String httpGetString(String urlStr, String referer) {

@@ -306,6 +306,7 @@ public class MainActivity extends Activity {
         micoRemoteMedia.start();
         LocalAdbBootstrap.ensureAsync(false);
         ui.postDelayed(localClockTick, Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L)));
+        ui.postDelayed(localLyricTick, 600L);
 
         if (!currentHost.isEmpty()) {
             connectToHost(currentHost, currentPort);
@@ -339,6 +340,20 @@ public class MainActivity extends Activity {
     private android.media.session.MediaController micoController = null;
     private boolean micoBrowserConnecting = false;
     private MicoRemoteMediaClient micoRemoteMedia = null;
+
+    private final Runnable localLyricTick = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed() || replacedByNewInstance) return;
+            if (micoRemoteMedia != null) {
+                MicoRemoteMediaClient.Snapshot snap = micoRemoteMedia.getLatest();
+                if (snap != null && snap.playbackState == 3 && snap.hasLyrics()) {
+                    refreshLiveMetrics();
+                }
+            }
+            ui.postDelayed(this, 600L);
+        }
+    };
 
     private final Runnable localClockTick = new Runnable() {
         @Override
@@ -646,6 +661,7 @@ public class MainActivity extends Activity {
             }
         }
         ui.removeCallbacks(localClockTick);
+        ui.removeCallbacks(localLyricTick);
         ui.removeCallbacks(localPomoTick);
         if (micoRemoteMedia != null) {
             micoRemoteMedia.stop();
@@ -4075,8 +4091,23 @@ public class MainActivity extends Activity {
                 if (snap.durationMs > 0) {
                     long totalSec = snap.durationMs / 1000L;
                     lms.durText = String.format(java.util.Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L);
+                    long posMs = micoRemoteMedia.getEstimatedPositionMs();
+                    long posSec = Math.min(totalSec, posMs / 1000L);
+                    lms.posText = String.format(java.util.Locale.US, "%02d:%02d", posSec / 60L, posSec % 60L);
+                    lms.progress = (int) Math.min(100L, Math.max(0L, (posMs * 100L) / snap.durationMs));
                 } else {
                     lms.durText = "";
+                    lms.posText = "";
+                    lms.progress = 0;
+                }
+                if (snap.hasLyrics()) {
+                    long posMs = micoRemoteMedia.getEstimatedPositionMs();
+                    MicoRemoteMediaClient.LyricSlice sl = snap.sliceAt(posMs);
+                    lms.hasLyrics = true;
+                    lms.lyricPrev = sl.prev;
+                    lms.lyric = sl.cur;
+                    lms.lyricNext = sl.next;
+                    lms.lyricNext2 = sl.next2;
                 }
                 if (snap.coverBitmap != null && !snap.coverBitmap.isRecycled()) {
                     localCoverBmp = snap.coverBitmap;
@@ -4089,10 +4120,10 @@ public class MainActivity extends Activity {
                 lms.title = shownPlaying ? "本机播放中" : (localMediaActiveOnce ? "已暂停" : "本机音频");
                 lms.artist = "小爱 / 本机控制";
                 lms.durText = "";
+                lms.posText = "";
                 lms.coverColor = shownPlaying ? "#1D4ED8" : "#3B3044";
             }
             lms.isPlaying = shownPlaying;
-            lms.posText = "";
             ms = lms;
         }
         if (!mediaSourcePills.isEmpty()) {
