@@ -13,6 +13,7 @@ import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.SystemClock;
+import android.util.Base64;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -67,7 +68,7 @@ final class MicoRemoteMediaClient {
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
     private static final long INCOMPLETE_RETRY_COOLDOWN_MS = 30L * 60L * 1000L;
-    private static final int CACHE_SCHEMA_VERSION = 9;
+    private static final int CACHE_SCHEMA_VERSION = 10;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
     private static final Pattern PART_NUM_PAT = Pattern.compile("(?:\\bpart|\\bpt|\\bvol|第)[\\s.\\-_]*([0-9]+|[ivx]+)(?![a-z0-9])");
 
@@ -363,12 +364,27 @@ final class MicoRemoteMediaClient {
         });
     }
 
+    private static Socket connectHelperWithRetry(int connectTimeoutMs, int soTimeoutMs) throws Exception {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            Socket sock = new Socket();
+            try {
+                sock.connect(new InetSocketAddress(HELPER_HOST, HELPER_PORT), connectTimeoutMs);
+                sock.setSoTimeout(soTimeoutMs);
+                return sock;
+            } catch (Exception e) {
+                try { sock.close(); } catch (Exception ignored) {}
+                if (attempt == 2) throw e;
+                // toybox nc -l has a brief ~5-30ms rebind window between sequential requests.
+                try { Thread.sleep(60L + attempt * 60L); } catch (InterruptedException ie) { throw e; }
+            }
+        }
+        throw new java.io.IOException("helper connect failed");
+    }
+
     private static long queryAudioFlingerPosMs() {
         Socket sock = null;
         try {
-            sock = new Socket();
-            sock.connect(new InetSocketAddress(HELPER_HOST, HELPER_PORT), 350);
-            sock.setSoTimeout(900);
+            sock = connectHelperWithRetry(350, 900);
             OutputStream out = sock.getOutputStream();
             out.write("__shell__|audiopos\n".getBytes(StandardCharsets.UTF_8));
             out.flush();
@@ -777,6 +793,196 @@ final class MicoRemoteMediaClient {
         return score;
     }
 
+    private static final class MicoAudioInfo {
+        final String name;
+        final String artistName;
+        final String albumName;
+        final String cover;
+        final String cpId;
+        final String cpName;
+        final long durationMs;
+
+        MicoAudioInfo(String name, String artistName, String albumName,
+                      String cover, String cpId, String cpName, long durationMs) {
+            this.name = name != null ? name : "";
+            this.artistName = artistName != null ? artistName : "";
+            this.albumName = albumName != null ? albumName : "";
+            this.cover = cover != null ? cover : "";
+            this.cpId = cpId != null ? cpId : "";
+            this.cpName = cpName != null ? cpName : "";
+            this.durationMs = durationMs;
+        }
+    }
+
+    private static int readU16BE(byte[] b, int p) {
+        return ((b[p] & 0xff) << 8) | (b[p + 1] & 0xff);
+    }
+
+    private static long readI64BE(byte[] b, int p) {
+        long v = 0L;
+        for (int i = 0; i < 8; i++) v = (v << 8) | (b[p + i] & 0xffL);
+        return v;
+    }
+
+    /** Minimal dynamic Java Serializable parser for MicoLauncher's Music$AudioInfo. */
+    private static MicoAudioInfo parseMicoAudioInfo(byte[] b) {
+        try {
+            if (b == null || b.length < 32) return null;
+            if ((b[0] & 0xff) != 0xac || (b[1] & 0xff) != 0xed || b[2] != 0 || b[3] != 5) return null;
+            int p = 4;
+            if ((b[p++] & 0xff) != 0x73) return null; // TC_OBJECT
+            if ((b[p++] & 0xff) != 0x72) return null; // TC_CLASSDESC
+            int clen = readU16BE(b, p); p += 2;
+            String cname = new String(b, p, clen, StandardCharsets.UTF_8); p += clen;
+            if (!cname.contains("AudioInfo")) return null;
+            p += 8 + 1; // serialVersionUID + flags
+            int nfields = readU16BE(b, p); p += 2;
+            char[] tcs = new char[nfields];
+            String[] fnames = new String[nfields];
+            for (int i = 0; i < nfields; i++) {
+                char tc = (char) (b[p++] & 0xff);
+                int flen = readU16BE(b, p); p += 2;
+                String fn = new String(b, p, flen, StandardCharsets.UTF_8); p += flen;
+                if (tc == 'L' || tc == '[') {
+                    int tag = b[p++] & 0xff;
+                    if (tag == 0x74) {
+                        int slen = readU16BE(b, p); p += 2 + slen;
+                    } else if (tag == 0x71) {
+                        p += 4;
+                    }
+                }
+                tcs[i] = tc;
+                fnames[i] = fn;
+            }
+            if ((b[p++] & 0xff) != 0x78) return null; // TC_ENDBLOCKDATA
+            int supTag = b[p++] & 0xff;
+            if (supTag != 0x70) return null; // TC_NULL (no superclass)
+
+            long durSec = 0L;
+            for (int i = 0; i < nfields; i++) {
+                char tc = tcs[i];
+                String fn = fnames[i];
+                if (tc == 'I' || tc == 'F') {
+                    if ("duration".equals(fn)) {
+                        durSec = ((b[p] & 0xffL) << 24) | ((b[p + 1] & 0xffL) << 16)
+                                | ((b[p + 2] & 0xffL) << 8) | (b[p + 3] & 0xffL);
+                    }
+                    p += 4;
+                } else if (tc == 'J' || tc == 'D') {
+                    if ("duration".equals(fn)) durSec = readI64BE(b, p);
+                    p += 8;
+                } else if (tc == 'S' || tc == 'C') {
+                    p += 2;
+                } else if (tc == 'Z' || tc == 'B') {
+                    p += 1;
+                }
+            }
+            String name = "", artist = "", album = "", cover = "", cpId = "", cpName = "";
+            for (int i = 0; i < nfields; i++) {
+                char tc = tcs[i];
+                if (tc != 'L' && tc != '[') continue;
+                int tag = b[p++] & 0xff;
+                String val = "";
+                if (tag == 0x74) {
+                    int slen = readU16BE(b, p); p += 2;
+                    val = new String(b, p, slen, StandardCharsets.UTF_8); p += slen;
+                } else if (tag == 0x71) {
+                    p += 4;
+                } else if (tag != 0x70) {
+                    break;
+                }
+                String fn = fnames[i];
+                if ("name".equals(fn)) name = val;
+                else if ("artistName".equals(fn)) artist = val;
+                else if ("albumName".equals(fn)) album = val;
+                else if ("cover".equals(fn)) cover = val;
+                else if ("cpID".equals(fn)) cpId = val;
+                else if ("cpName".equals(fn)) cpName = val;
+            }
+            long durMs = durSec > 0L ? (durSec < 10000L ? durSec * 1000L : durSec) : 0L;
+            if (name.isEmpty() && cpId.isEmpty() && cover.isEmpty()) return null;
+            return new MicoAudioInfo(name, artist, album, cover, cpId, cpName, durMs);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static MicoAudioInfo queryMicoAudioInfo(String title, String artist, String album) {
+        if (title == null || title.isEmpty()) return null;
+        // Strip parenthetical suffix so full-width/half-width brackets don't miss in grep -F
+        String needle = title.replaceAll("[(\\[（【].*$", "").trim();
+        if (needle.isEmpty()) needle = title.trim();
+        if (needle.length() > 40) needle = needle.substring(0, 40);
+        String b64Needle = Base64.encodeToString(needle.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+        Socket sock = null;
+        try {
+            sock = connectHelperWithRetry(350, 1800);
+            OutputStream out = sock.getOutputStream();
+            out.write(("__shell__|micoinfo|" + b64Needle + "\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            List<MicoAudioInfo> cands = new ArrayList<>();
+            StringBuilder curB64 = null;
+            String line;
+            while ((line = br.readLine()) != null) {
+                if ("__END__".equals(line)) break;
+                if ("__FILE__".equals(line)) {
+                    if (curB64 != null && curB64.length() > 0) {
+                        MicoAudioInfo parsed = parseMicoAudioInfo(Base64.decode(curB64.toString(), Base64.DEFAULT));
+                        if (parsed != null) cands.add(parsed);
+                    }
+                    curB64 = new StringBuilder();
+                } else if (curB64 != null) {
+                    curB64.append(line.trim());
+                }
+            }
+            if (curB64 != null && curB64.length() > 0) {
+                MicoAudioInfo parsed = parseMicoAudioInfo(Base64.decode(curB64.toString(), Base64.DEFAULT));
+                if (parsed != null) cands.add(parsed);
+            }
+            if (cands.isEmpty()) return null;
+
+            String wantN = title.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+            String wantA = artist != null ? artist.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "") : "";
+            String wantAl = album != null ? album.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "") : "";
+            MicoAudioInfo best = null;
+            int bestScore = Integer.MIN_VALUE;
+            for (MicoAudioInfo c : cands) {
+                String cn = c.name.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                String ca = c.artistName.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                String cal = c.albumName.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                int sc = 0;
+                if (!wantN.isEmpty() && cn.equals(wantN)) sc += 120;
+                else if (!wantN.isEmpty() && (cn.contains(wantN) || wantN.contains(cn))) sc += 50;
+                else sc -= 80;
+                if (!wantA.isEmpty() && !ca.isEmpty()) {
+                    if (ca.equals(wantA)) sc += 80;
+                    else if (wantA.contains(ca) || ca.contains(wantA)) sc += 45;
+                    else sc -= 40;
+                }
+                if (!wantAl.isEmpty() && !cal.isEmpty()) {
+                    if (cal.equals(wantAl)) sc += 60;
+                    else if (wantAl.contains(cal) || cal.contains(wantAl)) sc += 25;
+                }
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    best = c;
+                }
+            }
+            if (best != null && bestScore >= 40) {
+                Log.i(TAG, "micoinfo hit name=" + best.name + " cpName=" + best.cpName
+                        + " cpID=" + best.cpId + " durMs=" + best.durationMs
+                        + " hasCover=" + !best.cover.isEmpty() + " score=" + bestScore);
+                return best;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "micoinfo query failed: " + e.getMessage());
+        } finally {
+            if (sock != null) try { sock.close(); } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
     private void startAsyncLookup(long gen, String lookupKey, String title, String artist, String album,
                                   long existingDurMs, List<LyricLine> existingLyrics, Bitmap existingBmp) {
         ExecutorService pool = fetchPool;
@@ -786,63 +992,84 @@ final class MicoRemoteMediaClient {
             String query = (artist != null && !artist.isEmpty()) ? (artist + " " + title) : title;
             String qqAlbummid = "";
             String qqSongmid = "";
+            String qqMusicId = "";
             String qqCoverUrl = "";
             String qqReferer = null;
             long qqDurMs = 0L;
 
-            // 1) Quick QQ Music search (n=6, scored to avoid Remix/Live/wrong-speed uploads hijacking tracks)
+            // 0) Ground truth from MicoLauncher's own audio_info_cache (exact cpID, 500x500 cover, exact duration!)
+            MicoAudioInfo micoInfo = queryMicoAudioInfo(title, artist, album);
+            if (!started || gen != lookupGen.get()) return;
             boolean qqConfident = false;
-            try {
-                JSONObject bestItem = null;
-                int bestScore = Integer.MIN_VALUE;
-                String cleanTitle = title.replaceAll("[(\\[（【)\\]）】]", " ").replaceAll("\\s+", " ").trim();
-                String[] queries = cleanTitle.isEmpty() ? new String[]{query} : new String[]{query, cleanTitle};
-                for (int qi = 0; qi < queries.length; qi++) {
-                    String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=6&format=json&w="
-                            + URLEncoder.encode(queries[qi], "UTF-8");
-                    String body = httpGetString(url, "https://y.qq.com/");
-                    if (body != null && !body.isEmpty()) {
-                        JSONObject root = new JSONObject(body);
-                        JSONObject data = root.optJSONObject("data");
-                        JSONObject songObj = data != null ? data.optJSONObject("song") : null;
-                        JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
-                        if (list != null && list.length() > 0) {
-                            for (int i = 0; i < list.length(); i++) {
-                                JSONObject c = list.getJSONObject(i);
-                                int sc = scoreQqCandidate(c, title, artist, album) - i;
-                                if (sc > bestScore) {
-                                    bestScore = sc;
-                                    bestItem = c;
+            if (micoInfo != null) {
+                if (micoInfo.durationMs > 0L) qqDurMs = micoInfo.durationMs;
+                if (micoInfo.cover.startsWith("http://") || micoInfo.cover.startsWith("https://")) {
+                    qqCoverUrl = micoInfo.cover;
+                    qqReferer = qqCoverUrl.contains("gtimg.cn") ? "https://y.qq.com/" : null;
+                }
+                if (micoInfo.cpId.matches("\\d{1,20}")) {
+                    qqMusicId = micoInfo.cpId;
+                    qqConfident = true;
+                }
+            }
+
+            // 1) Fallback QQ Music search only if MicoLauncher cache didn't give exact musicid/cover
+            if (qqMusicId.isEmpty() || qqCoverUrl.isEmpty()) {
+                try {
+                    JSONObject bestItem = null;
+                    int bestScore = Integer.MIN_VALUE;
+                    String cleanTitle = title.replaceAll("[(\\[（【)\\]）】]", " ").replaceAll("\\s+", " ").trim();
+                    String[] queries = cleanTitle.isEmpty() ? new String[]{query} : new String[]{query, cleanTitle};
+                    for (int qi = 0; qi < queries.length; qi++) {
+                        String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=6&format=json&w="
+                                + URLEncoder.encode(queries[qi], "UTF-8");
+                        String body = httpGetString(url, "https://y.qq.com/");
+                        if (body != null && !body.isEmpty()) {
+                            JSONObject root = new JSONObject(body);
+                            JSONObject data = root.optJSONObject("data");
+                            JSONObject songObj = data != null ? data.optJSONObject("song") : null;
+                            JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
+                            if (list != null && list.length() > 0) {
+                                for (int i = 0; i < list.length(); i++) {
+                                    JSONObject c = list.getJSONObject(i);
+                                    int sc = scoreQqCandidate(c, title, artist, album) - i;
+                                    if (sc > bestScore) {
+                                        bestScore = sc;
+                                        bestItem = c;
+                                    }
                                 }
                             }
                         }
+                        if (bestScore >= 30) break;
                     }
-                    if (bestScore >= 30) break;
-                }
-                if (bestItem != null) {
-                    qqConfident = bestScore >= 30;
-                    if (qqConfident) {
-                        qqAlbummid = bestItem.optString("albummid", "").trim();
-                        qqSongmid = bestItem.optString("songmid", "").trim();
-                        qqDurMs = bestItem.optLong("interval", 0L) * 1000L;
-                        if (qqAlbummid.matches("[A-Za-z0-9]{1,32}")) {
-                            qqCoverUrl = "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + qqAlbummid + ".jpg";
-                            qqReferer = "https://y.qq.com/";
+                    if (bestItem != null && bestScore >= 30) {
+                        if (qqMusicId.isEmpty()) {
+                            qqSongmid = bestItem.optString("songmid", "").trim();
+                            qqConfident = true;
                         }
+                        if (qqDurMs <= 0L) qqDurMs = bestItem.optLong("interval", 0L) * 1000L;
+                        if (qqCoverUrl.isEmpty()) {
+                            qqAlbummid = bestItem.optString("albummid", "").trim();
+                            if (qqAlbummid.matches("[A-Za-z0-9]{1,32}")) {
+                                qqCoverUrl = "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + qqAlbummid + ".jpg";
+                                qqReferer = "https://y.qq.com/";
+                            }
+                        }
+                        Log.i(TAG, "QQ picked name=" + bestItem.optString("songname", "")
+                                + " mid=" + bestItem.optString("songmid", "")
+                                + " durMs=" + (bestItem.optLong("interval", 0L) * 1000L)
+                                + " score=" + bestScore);
                     }
-                    Log.i(TAG, "QQ picked name=" + bestItem.optString("songname", "")
-                            + " mid=" + bestItem.optString("songmid", "")
-                            + " durMs=" + (bestItem.optLong("interval", 0L) * 1000L)
-                            + " score=" + bestScore + " confident=" + qqConfident);
+                } catch (Exception e) {
+                    Log.w(TAG, "QQ search failed: " + e.getMessage());
                 }
-            } catch (Exception e) {
-                Log.w(TAG, "QQ search failed: " + e.getMessage());
             }
             if (!started || gen != lookupGen.get()) return;
 
             final long targetDurMs = existingDurMs > 0L ? existingDurMs : qqDurMs;
             final String fCoverUrl = qqCoverUrl;
             final String fReferer = qqReferer;
+            final String fMusicId = qqMusicId;
             final String fSongmid = qqConfident ? qqSongmid : "";
             final boolean needCover = (existingBmp == null);
             final boolean needLyrics = (existingLyrics == null || existingLyrics.isEmpty());
@@ -881,9 +1108,11 @@ final class MicoRemoteMediaClient {
                 return null;
             }) : null;
 
-            Future<String[]> qqLrcFut = (needLyrics && !fSongmid.isEmpty() && fSongmid.matches("[A-Za-z0-9]{1,32}"))
+            Future<String[]> qqLrcFut = (needLyrics && (!fMusicId.isEmpty() || (!fSongmid.isEmpty() && fSongmid.matches("[A-Za-z0-9]{1,32}"))))
                     ? pool.submit(() -> {
-                        String[] pair = fetchQqLyricsRaw(fSongmid);
+                        String[] pair = !fMusicId.isEmpty()
+                                ? fetchQqLyricsByMusicId(fMusicId)
+                                : fetchQqLyricsRaw(fSongmid);
                         // Show exact QQ-timed lyrics immediately before NetEase translation finishes!
                         if (!pair[0].isEmpty()) {
                             List<LyricLine> quickLines = !pair[1].isEmpty()
@@ -1257,6 +1486,25 @@ final class MicoRemoteMediaClient {
 
         if (cover.isEmpty() && merged.isEmpty() && durMs <= 0L) return null;
         return new CoverLookupResult(cover, referer, durMs, merged);
+    }
+
+    private static String[] fetchQqLyricsByMusicId(String musicId) {
+        try {
+            String url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?musicid="
+                    + URLEncoder.encode(musicId, "UTF-8") + "&format=json&nobase64=1";
+            String body = httpGetString(url, "https://y.qq.com/");
+            if (body == null || body.isEmpty()) return new String[]{"", ""};
+            JSONObject obj = new JSONObject(body);
+            String lrc = decodeHtmlEntities(obj.optString("lyric", ""));
+            String trans = decodeHtmlEntities(obj.optString("trans", ""));
+            if (lrc.contains("没有填词的纯音乐") || lrc.contains("纯音乐，请欣赏")) {
+                return new String[]{"", ""};
+            }
+            return new String[]{lrc, trans};
+        } catch (Exception e) {
+            Log.w(TAG, "QQ musicid lyric fetch failed: " + e.getMessage());
+            return new String[]{"", ""};
+        }
     }
 
     private static String[] fetchQqLyricsRaw(String songmid) {

@@ -146,6 +146,20 @@ while true; do
           input keyevent KEYCODE_BACK >/dev/null 2>&1 && echo OK || echo ERR "cmd failed" ;;
         "input keyevent KEYCODE_HOME")
           input keyevent KEYCODE_HOME >/dev/null 2>&1 && echo OK || echo ERR "cmd failed" ;;
+        "micoinfo")
+          DIR=/sdcard/Android/data/com.xiaomi.micolauncher/cache/audio_info_cache
+          case "$extra" in
+            ""|*[!A-Za-z0-9+/=]*) ;;
+            *)
+              NEEDLE=$(printf "%s" "$extra" | toybox base64 -d 2>/dev/null)
+              if [ -n "$NEEDLE" ] && [ -d "$DIR" ]; then
+                for f in $(grep -lF -- "$NEEDLE" "$DIR"/*.1 2>/dev/null | head -n 8); do
+                  echo "__FILE__"
+                  toybox base64 "$f" 2>/dev/null
+                done
+              fi ;;
+          esac
+          echo "__END__" ;;
         "audiopos")
           MPID=$(toybox pidof com.xiaomi.micolauncher 2>/dev/null)
           if [ -n "$MPID" ]; then
