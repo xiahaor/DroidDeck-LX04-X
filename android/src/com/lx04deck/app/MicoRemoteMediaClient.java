@@ -67,7 +67,7 @@ final class MicoRemoteMediaClient {
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
     private static final long INCOMPLETE_RETRY_COOLDOWN_MS = 30L * 60L * 1000L;
-    private static final int CACHE_SCHEMA_VERSION = 5;
+    private static final int CACHE_SCHEMA_VERSION = 6;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
     private static final Pattern PART_NUM_PAT = Pattern.compile("(?:\\bpart|\\bpt|\\bvol|第)[\\s.\\-_]*([0-9]+|[ivx]+)(?![a-z0-9])");
 
@@ -703,7 +703,7 @@ final class MicoRemoteMediaClient {
             score += wantPart.equals(candPart) ? 60 : -180;
         }
 
-        // Heavily penalize unrequested variants (Remix, Instrumental, Live, DJ, Cover, Acoustic)
+        // Heavily penalize unrequested variants (Remix, Instrumental, Live, DJ, Cover, Acoustic, Slowed/降调)
         String[] variantTags = {
                 "\\bremix\\b",
                 "\\binstrumental\\b|纯音乐|伴奏|karaoke|消音",
@@ -712,7 +712,7 @@ final class MicoRemoteMediaClient {
                 "\\bcover\\b|翻唱",
                 "\\bacoustic\\b",
                 "\\bdemo\\b",
-                "\\bspeed\\s*up\\b|\\bslowed\\b"
+                "\\bspeed\\s*up\\b|\\bsped\\s*up\\b|\\bslowed\\b|\\bnightcore\\b|降调|升调|0\\.\\d+x|1\\.\\d+x"
         };
         for (String tag : variantTags) {
             boolean wantHas = hasVariantTag(wantTitle, tag);
@@ -781,37 +781,50 @@ final class MicoRemoteMediaClient {
             String qqReferer = null;
             long qqDurMs = 0L;
 
-            // 1) Quick QQ Music search (n=6, scored to avoid Remix/Live hijacking original tracks)
+            // 1) Quick QQ Music search (n=6, scored to avoid Remix/Live/wrong-speed uploads hijacking tracks)
+            boolean qqConfident = false;
             try {
-                String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=6&format=json&w="
-                        + URLEncoder.encode(query, "UTF-8");
-                String body = httpGetString(url, "https://y.qq.com/");
-                if (body != null && !body.isEmpty()) {
-                    JSONObject root = new JSONObject(body);
-                    JSONObject data = root.optJSONObject("data");
-                    JSONObject songObj = data != null ? data.optJSONObject("song") : null;
-                    JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
-                    if (list != null && list.length() > 0) {
-                        JSONObject item = list.getJSONObject(0);
-                        int bestScore = Integer.MIN_VALUE;
-                        for (int i = 0; i < list.length(); i++) {
-                            JSONObject c = list.getJSONObject(i);
-                            int sc = scoreQqCandidate(c, title, artist, album) - i;
-                            if (sc > bestScore) {
-                                bestScore = sc;
-                                item = c;
+                JSONObject bestItem = null;
+                int bestScore = Integer.MIN_VALUE;
+                String cleanTitle = title.replaceAll("[(\\[（【)\\]）】]", " ").replaceAll("\\s+", " ").trim();
+                String[] queries = cleanTitle.isEmpty() ? new String[]{query} : new String[]{query, cleanTitle};
+                for (int qi = 0; qi < queries.length; qi++) {
+                    String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=6&format=json&w="
+                            + URLEncoder.encode(queries[qi], "UTF-8");
+                    String body = httpGetString(url, "https://y.qq.com/");
+                    if (body != null && !body.isEmpty()) {
+                        JSONObject root = new JSONObject(body);
+                        JSONObject data = root.optJSONObject("data");
+                        JSONObject songObj = data != null ? data.optJSONObject("song") : null;
+                        JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
+                        if (list != null && list.length() > 0) {
+                            for (int i = 0; i < list.length(); i++) {
+                                JSONObject c = list.getJSONObject(i);
+                                int sc = scoreQqCandidate(c, title, artist, album) - i;
+                                if (sc > bestScore) {
+                                    bestScore = sc;
+                                    bestItem = c;
+                                }
                             }
                         }
-                        qqAlbummid = item.optString("albummid", "").trim();
-                        qqSongmid = item.optString("songmid", "").trim();
-                        qqDurMs = item.optLong("interval", 0L) * 1000L;
-                        Log.i(TAG, "QQ picked name=" + item.optString("songname", "")
-                                + " mid=" + qqSongmid + " durMs=" + qqDurMs + " score=" + bestScore);
+                    }
+                    if (bestScore >= 30) break;
+                }
+                if (bestItem != null) {
+                    qqConfident = bestScore >= 30;
+                    if (qqConfident) {
+                        qqAlbummid = bestItem.optString("albummid", "").trim();
+                        qqSongmid = bestItem.optString("songmid", "").trim();
+                        qqDurMs = bestItem.optLong("interval", 0L) * 1000L;
                         if (qqAlbummid.matches("[A-Za-z0-9]{1,32}")) {
                             qqCoverUrl = "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + qqAlbummid + ".jpg";
                             qqReferer = "https://y.qq.com/";
                         }
                     }
+                    Log.i(TAG, "QQ picked name=" + bestItem.optString("songname", "")
+                            + " mid=" + bestItem.optString("songmid", "")
+                            + " durMs=" + (bestItem.optLong("interval", 0L) * 1000L)
+                            + " score=" + bestScore + " confident=" + qqConfident);
                 }
             } catch (Exception e) {
                 Log.w(TAG, "QQ search failed: " + e.getMessage());
@@ -821,7 +834,7 @@ final class MicoRemoteMediaClient {
             final long targetDurMs = existingDurMs > 0L ? existingDurMs : qqDurMs;
             final String fCoverUrl = qqCoverUrl;
             final String fReferer = qqReferer;
-            final String fSongmid = qqSongmid;
+            final String fSongmid = qqConfident ? qqSongmid : "";
             final boolean needCover = (existingBmp == null);
             final boolean needLyrics = (existingLyrics == null || existingLyrics.isEmpty());
 
@@ -1246,6 +1259,9 @@ final class MicoRemoteMediaClient {
             JSONObject obj = new JSONObject(body);
             String lrc = decodeHtmlEntities(obj.optString("lyric", ""));
             String trans = decodeHtmlEntities(obj.optString("trans", ""));
+            if (lrc.contains("没有填词的纯音乐") || lrc.contains("纯音乐，请欣赏")) {
+                return new String[]{"", ""};
+            }
             return new String[]{lrc, trans};
         } catch (Exception e) {
             Log.w(TAG, "QQ lyric fetch failed: " + e.getMessage());
@@ -1372,7 +1388,8 @@ final class MicoRemoteMediaClient {
                 }
             }
 
-            if (pickedId <= 0L || bestScore < 20) {
+            // Require confident match on NetEase too (avoid matching normal-speed original to 降调版)
+            if (pickedId <= 0L || bestScore < 40) {
                 Log.w(TAG, "NetEase no confident match for title=" + title + " bestScore=" + bestScore);
                 return new String[]{"", ""};
             }
