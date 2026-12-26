@@ -53,12 +53,13 @@ touch $ALLOWED && chmod 666 $STATE $ALLOWED   # app uid 需要写这两个文件
 # duplicate `am start` races between WATCHER_PID and LOGCAT_PID.
 reclaim_home() {
   FORCE_R="$1"
-  NOW_R=$(date +%s 2>/dev/null || echo 0)
+  NOW_R=$(date +%s%3N 2>/dev/null || echo 0)
+  case "$NOW_R" in ''|*[!0-9]*) NOW_R=0 ;; esac
   if [ "$FORCE_R" != "force" ]; then
     LAST_R=$(cat "$RECLAIM_TS" 2>/dev/null)
     case "$LAST_R" in ''|*[!0-9]*) LAST_R=0 ;; esac
     DIFF_R=$((NOW_R - LAST_R))
-    if [ "$LAST_R" -gt 0 ] && [ "$DIFF_R" -ge 0 ] && [ "$DIFF_R" -lt 1 ]; then
+    if [ "$LAST_R" -gt 0 ] && [ "$DIFF_R" -ge 0 ] && [ "$DIFF_R" -lt 1500 ]; then
       return 0
     fi
   fi
