@@ -300,19 +300,13 @@ public class MainActivity extends Activity {
         // Restore the last server-pushed dashboard so offline/cold-start shows the real
         // pages instead of a separate offline UI.
         restorePersistedConfig();
+        ensureMicoMediaController();
+        micoRemoteMedia = new MicoRemoteMediaClient(this, ui, () -> {
+            if (!isFinishing() && !isDestroyed() && !replacedByNewInstance) refreshLiveMetrics();
+        });
+        micoRemoteMedia.start();
+        LocalAdbBootstrap.ensureAsync(false);
         registerVolumeReceiver();
-        // Defer background Binder/ADB startup briefly so the first dashboard frame renders fastest after cold start.
-        ui.postDelayed(() -> {
-            if (isFinishing() || isDestroyed() || replacedByNewInstance) return;
-            ensureMicoMediaController();
-            if (micoRemoteMedia == null) {
-                micoRemoteMedia = new MicoRemoteMediaClient(this, ui, () -> {
-                    if (!isFinishing() && !isDestroyed() && !replacedByNewInstance) refreshLiveMetrics();
-                });
-                micoRemoteMedia.start();
-            }
-            LocalAdbBootstrap.ensureAsync(false);
-        }, 350L);
         ui.postDelayed(localClockTick, Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L)));
         ui.postDelayed(localLyricTick, 600L);
 
