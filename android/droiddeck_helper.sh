@@ -117,6 +117,15 @@ while true; do
           input keyevent KEYCODE_BACK >/dev/null 2>&1 && echo OK || echo ERR "cmd failed" ;;
         "input keyevent KEYCODE_HOME")
           input keyevent KEYCODE_HOME >/dev/null 2>&1 && echo OK || echo ERR "cmd failed" ;;
+        "audiopos")
+          MPID=$(toybox pidof com.xiaomi.micolauncher 2>/dev/null)
+          if [ -n "$MPID" ]; then
+            RAW=$(dumpsys media.audio_flinger 2>/dev/null | grep " $MPID " | grep -v "removeTrack_l" | grep -E " (44100|48000|32000|22050|88200|96000) +3 ")
+            LINE=$(printf "%s\n" "$RAW" | grep -m1 " yes ")
+            [ -z "$LINE" ] && LINE=$(printf "%s\n" "$RAW" | head -n 1)
+            [ -n "$LINE" ] && printf "%s\n" "$LINE"
+          fi
+          echo "__END__" ;;
         *) echo ERR "not allowed" ;;
       esac
       exit 0

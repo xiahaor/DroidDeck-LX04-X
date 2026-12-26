@@ -18,9 +18,14 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -47,6 +52,8 @@ final class MicoRemoteMediaClient {
     private static final String DESCRIPTOR = "com.xiaomi.micolauncher.IMicoRemoteService";
     private static final int TX_GET_MEDIA_METADATA = 4;
     private static final int TX_GET_PLAYBACK_STATE = 5;
+    private static final String HELPER_HOST = "127.0.0.1";
+    private static final int HELPER_PORT = 18199;
     private static final int MAX_COVER_PX = 256;
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
@@ -159,6 +166,7 @@ final class MicoRemoteMediaClient {
     private long accumulatedPosMs = 0L;
     private long playingSinceElapsedMs = 0L;
     private boolean posIsPlaying = false;
+    private long lastAudioPosSyncElapsedMs = 0L;
     private long lastBindAttemptMs = 0L;
 
     private final ServiceConnection conn = new ServiceConnection() {
@@ -224,22 +232,81 @@ final class MicoRemoteMediaClient {
 
     private synchronized void updatePositionClock(String trackKey, boolean playingNow) {
         long now = SystemClock.elapsedRealtime();
-        if (!trackKey.equals(posTrackKey)) {
+        boolean trackChanged = !trackKey.equals(posTrackKey);
+        if (trackChanged) {
             posTrackKey = trackKey;
             accumulatedPosMs = 0L;
             posIsPlaying = playingNow;
             playingSinceElapsedMs = playingNow ? now : 0L;
+            lastAudioPosSyncElapsedMs = 0L;
             return;
         }
         if (playingNow && !posIsPlaying) {
             posIsPlaying = true;
             playingSinceElapsedMs = now;
+            lastAudioPosSyncElapsedMs = 0L;
         } else if (!playingNow && posIsPlaying) {
             if (playingSinceElapsedMs > 0L) {
                 accumulatedPosMs += Math.max(0L, now - playingSinceElapsedMs);
             }
             posIsPlaying = false;
             playingSinceElapsedMs = 0L;
+        }
+    }
+
+    private void maybeSyncAudioFlingerPosition(long durationMs, boolean playingNow, boolean force) {
+        long now = SystemClock.elapsedRealtime();
+        if (!force && lastAudioPosSyncElapsedMs > 0L && now - lastAudioPosSyncElapsedMs < 5000L) {
+            return;
+        }
+        lastAudioPosSyncElapsedMs = now;
+        long hwPosMs = queryAudioFlingerPosMs();
+        if (hwPosMs < 0L) return;
+        if (durationMs > 0L && hwPosMs > durationMs + 5000L) return;
+        if (durationMs > 0L && hwPosMs > durationMs) hwPosMs = durationMs;
+        long est = getEstimatedPositionMs();
+        synchronized (this) {
+            accumulatedPosMs = hwPosMs;
+            posIsPlaying = playingNow;
+            playingSinceElapsedMs = playingNow ? SystemClock.elapsedRealtime() : 0L;
+        }
+        if (force || Math.abs(hwPosMs - est) >= 1500L) {
+            Log.i(TAG, "audiopos synced hwPosMs=" + hwPosMs + " (was est=" + est + ")");
+            notifyUi();
+        }
+    }
+
+    private static long queryAudioFlingerPosMs() {
+        Socket sock = null;
+        try {
+            sock = new Socket();
+            sock.connect(new InetSocketAddress(HELPER_HOST, HELPER_PORT), 350);
+            sock.setSoTimeout(900);
+            OutputStream out = sock.getOutputStream();
+            out.write("__shell__|audiopos\n".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            String trackLine = null;
+            String line;
+            while ((line = br.readLine()) != null) {
+                if ("__END__".equals(line)) break;
+                if (trackLine == null && !line.trim().isEmpty()) trackLine = line.trim();
+            }
+            if (trackLine == null) return -1L;
+            String[] cols = trackLine.split("\\s+");
+            int off = (cols.length > 0 && "T".equals(cols[0])) ? 1 : 0;
+            if (cols.length <= 13 + off) return -1L;
+            String active = cols[1 + off];
+            if (!"yes".equals(active) && !"no".equals(active)) return -1L;
+            if (!"3".equals(cols[9 + off])) return -1L;
+            long srate = Long.parseLong(cols[8 + off]);
+            long serverFrames = Long.parseLong(cols[13 + off], 16);
+            if (srate < 8000L || serverFrames < 0L) return -1L;
+            return (serverFrames * 1000L) / srate;
+        } catch (Exception ignored) {
+            return -1L;
+        } finally {
+            if (sock != null) try { sock.close(); } catch (Exception ignored) {}
         }
     }
 
@@ -347,6 +414,7 @@ final class MicoRemoteMediaClient {
         Bitmap finalBmp = null;
 
         String trackKey = title + "|" + artist + "|" + album;
+        boolean forcePosSync = !trackKey.equals(posTrackKey) || (pbState == 3 && !posIsPlaying);
         updatePositionClock(trackKey, pbState == 3);
         List<LyricLine> lyrics = Collections.emptyList();
 
@@ -430,6 +498,9 @@ final class MicoRemoteMediaClient {
         latest = new Snapshot(title, artist, album, durMs, pbState, coverId, coverColor, finalBmp, lyrics);
         if (snapChanged) {
             notifyUi();
+        }
+        if (!title.isEmpty()) {
+            maybeSyncAudioFlingerPosition(durMs, pbState == 3, forcePosSync);
         }
     }
 
