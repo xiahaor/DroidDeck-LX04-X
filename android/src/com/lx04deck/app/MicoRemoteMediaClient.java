@@ -1,0 +1,579 @@
+package com.lx04deck.app;
+
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.media.MediaMetadata;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Read-only client for Xiaomi MicoLauncher's IMicoRemoteService
+ * (getMediaMetadata = tx 4, getPlaybackState = tx 5).
+ *
+ * Intentionally avoids registerSystemUIMediaPlayerCallback so we never steal
+ * SystemUI's single callback slot; lightweight polling works across MicoLauncher
+ * restarts and exposes the built-in QQ Music song title, artist, duration, and cover.
+ */
+final class MicoRemoteMediaClient {
+    private static final String TAG = "DroidDeckMicoMeta";
+    private static final String PKG = "com.xiaomi.micolauncher";
+    private static final String CLS = "com.xiaomi.micolauncher.common.services.MicoRemoteService";
+    private static final String ACTION = "com.xiaomi.micolauncher.IMicoRemoteService";
+    private static final String DESCRIPTOR = "com.xiaomi.micolauncher.IMicoRemoteService";
+    private static final int TX_GET_MEDIA_METADATA = 4;
+    private static final int TX_GET_PLAYBACK_STATE = 5;
+    private static final int MAX_COVER_PX = 256;
+    private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
+
+    interface Listener {
+        void onLocalMediaUpdated();
+    }
+
+    static final class Snapshot {
+        final String title;
+        final String artist;
+        final String album;
+        final long durationMs;
+        final int playbackState;
+        final String coverId;
+        final String coverColor;
+        final Bitmap coverBitmap;
+
+        Snapshot(String title, String artist, String album, long durationMs,
+                 int playbackState, String coverId, String coverColor, Bitmap coverBitmap) {
+            this.title = title;
+            this.artist = artist;
+            this.album = album;
+            this.durationMs = durationMs;
+            this.playbackState = playbackState;
+            this.coverId = coverId;
+            this.coverColor = coverColor;
+            this.coverBitmap = coverBitmap;
+        }
+    }
+
+    private final Context appCtx;
+    private final Handler mainUi;
+    private final Listener listener;
+    private HandlerThread workerThread;
+    private Handler worker;
+    private volatile boolean started = false;
+    private volatile boolean bound = false;
+    private volatile IBinder remote;
+
+    private volatile Snapshot latest = null;
+    private String lastLogKey = "";
+    private String cachedCoverUri = "";
+    private Bitmap cachedUriBitmap = null;
+    private String cachedUriColor = "#1D4ED8";
+    private String cachedInlineKey = "";
+    private Bitmap cachedInlineBitmap = null;
+    private String cachedInlineColor = "#1D4ED8";
+    private String cachedLookupKey = "";
+    private String cachedLookupCoverId = "";
+    private Bitmap cachedLookupBitmap = null;
+    private String cachedLookupColor = "#1D4ED8";
+    private long cachedLookupDurMs = 0L;
+    private long lastBindAttemptMs = 0L;
+
+    private final ServiceConnection conn = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {
+            remote = service;
+            Log.i(TAG, "connected to MicoRemoteService");
+            if (worker != null) {
+                worker.removeCallbacks(pollTask);
+                worker.post(pollTask);
+            }
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            remote = null;
+            Log.w(TAG, "MicoRemoteService disconnected, will rebind");
+            scheduleRebind();
+        }
+    };
+
+    private final Runnable pollTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!started) return;
+            try {
+                if (remote == null) {
+                    maybeBind();
+                } else {
+                    pollOnce();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "poll error: " + t.getMessage());
+            }
+            if (started && worker != null) {
+                long delay = (remote == null) ? 2500L : 1500L;
+                worker.postDelayed(this, delay);
+            }
+        }
+    };
+
+    MicoRemoteMediaClient(Context ctx, Handler mainUi, Listener listener) {
+        this.appCtx = ctx.getApplicationContext();
+        this.mainUi = mainUi;
+        this.listener = listener;
+    }
+
+    Snapshot getLatest() {
+        return latest;
+    }
+
+    void start() {
+        if (started) return;
+        started = true;
+        workerThread = new HandlerThread("DDMicoRemoteMedia");
+        workerThread.start();
+        worker = new Handler(workerThread.getLooper());
+        worker.post(pollTask);
+    }
+
+    void stop() {
+        started = false;
+        remote = null;
+        if (worker != null) {
+            worker.removeCallbacksAndMessages(null);
+            worker = null;
+        }
+        if (workerThread != null) {
+            workerThread.quitSafely();
+            workerThread = null;
+        }
+        if (bound) {
+            bound = false;
+            try {
+                appCtx.unbindService(conn);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void scheduleRebind() {
+        if (!started || worker == null) return;
+        worker.removeCallbacks(pollTask);
+        worker.postDelayed(pollTask, 2000L);
+    }
+
+    private void maybeBind() {
+        long now = System.currentTimeMillis();
+        if (now - lastBindAttemptMs < 2000L) return;
+        lastBindAttemptMs = now;
+        if (bound) {
+            try {
+                appCtx.unbindService(conn);
+            } catch (Exception ignored) {
+            }
+            bound = false;
+        }
+        try {
+            Intent intent = new Intent(ACTION);
+            intent.setComponent(new ComponentName(PKG, CLS));
+            bound = appCtx.bindService(intent, conn, Context.BIND_AUTO_CREATE);
+            if (!bound) {
+                Log.w(TAG, "bindService returned false for MicoRemoteService");
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "bindService failed: " + e.getMessage());
+        }
+    }
+
+    private void pollOnce() {
+        IBinder b = remote;
+        if (b == null) return;
+        int pbState = queryPlaybackState(b);
+        MediaMetadata md = queryMediaMetadata(b);
+        if (md == null) {
+            if (latest != null && latest.playbackState != pbState) {
+                latest = new Snapshot(latest.title, latest.artist, latest.album,
+                        latest.durationMs, pbState, latest.coverId, latest.coverColor, latest.coverBitmap);
+                notifyUi();
+            }
+            if (!"null".equals(lastLogKey)) {
+                lastLogKey = "null";
+                Log.i(TAG, "getMediaMetadata()=null pbState=" + pbState);
+            }
+            return;
+        }
+
+        String title = firstNonEmpty(
+                safeStr(md, MediaMetadata.METADATA_KEY_TITLE),
+                safeStr(md, MediaMetadata.METADATA_KEY_DISPLAY_TITLE));
+        String artist = firstNonEmpty(
+                safeStr(md, MediaMetadata.METADATA_KEY_ARTIST),
+                safeStr(md, MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
+                safeStr(md, MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE));
+        String album = firstNonEmpty(
+                safeStr(md, MediaMetadata.METADATA_KEY_ALBUM),
+                safeStr(md, MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION));
+        long durMs = 0L;
+        try {
+            durMs = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
+        } catch (Exception ignored) {
+        }
+        String coverUri = firstNonEmpty(
+                safeStr(md, MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI),
+                safeStr(md, MediaMetadata.METADATA_KEY_ALBUM_ART_URI),
+                safeStr(md, MediaMetadata.METADATA_KEY_ART_URI));
+        Bitmap inlineBmp = firstNonNullBmp(md);
+
+        String coverId = "";
+        String coverColor = "#1D4ED8";
+        Bitmap finalBmp = null;
+
+        if (inlineBmp != null && !inlineBmp.isRecycled()) {
+            String inlineKey = "mico_bmp:" + title + "|" + artist + "|" + inlineBmp.getWidth() + "x" + inlineBmp.getHeight();
+            if (!inlineKey.equals(cachedInlineKey) || cachedInlineBitmap == null || cachedInlineBitmap.isRecycled()) {
+                Bitmap scaled = scaleDown(inlineBmp, MAX_COVER_PX);
+                cachedInlineBitmap = scaled;
+                cachedInlineColor = extractAccentHex(scaled, "#1D4ED8");
+                cachedInlineKey = inlineKey;
+            }
+            finalBmp = cachedInlineBitmap;
+            coverColor = cachedInlineColor;
+            coverId = cachedInlineKey;
+        } else if (!coverUri.isEmpty()) {
+            if (!coverUri.equals(cachedCoverUri) || cachedUriBitmap == null || cachedUriBitmap.isRecycled()) {
+                cachedCoverUri = coverUri;
+                cachedUriBitmap = null;
+                cachedUriColor = "#1D4ED8";
+                if (coverUri.startsWith("http://") || coverUri.startsWith("https://")) {
+                    Bitmap fetched = fetchCoverBitmap(coverUri);
+                    if (fetched != null) {
+                        cachedUriBitmap = fetched;
+                        cachedUriColor = extractAccentHex(fetched, "#1D4ED8");
+                    }
+                }
+            }
+            if (cachedUriBitmap != null && !cachedUriBitmap.isRecycled()) {
+                finalBmp = cachedUriBitmap;
+                coverColor = cachedUriColor;
+                coverId = "mico_uri:" + coverUri;
+            }
+        } else if (!title.isEmpty()) {
+            String lookupKey = title + "|" + artist + "|" + album;
+            if (!lookupKey.equals(cachedLookupKey)) {
+                cachedLookupKey = lookupKey;
+                cachedLookupCoverId = "";
+                cachedLookupBitmap = null;
+                cachedLookupColor = "#1D4ED8";
+                cachedLookupDurMs = 0L;
+                CoverLookupResult res = lookupCoverAndDuration(title, artist);
+                if (res != null) {
+                    cachedLookupDurMs = res.durationMs;
+                    if (res.coverUrl != null && !res.coverUrl.isEmpty()) {
+                        Bitmap fetched = fetchCoverBitmap(res.coverUrl, res.referer);
+                        if (fetched != null) {
+                            cachedLookupBitmap = fetched;
+                            cachedLookupColor = extractAccentHex(fetched, "#1D4ED8");
+                            cachedLookupCoverId = "mico_lookup:" + lookupKey;
+                        }
+                    }
+                }
+            }
+            if (durMs <= 0 && cachedLookupDurMs > 0) {
+                durMs = cachedLookupDurMs;
+            }
+            if (cachedLookupBitmap != null && !cachedLookupBitmap.isRecycled()) {
+                finalBmp = cachedLookupBitmap;
+                coverColor = cachedLookupColor;
+                coverId = cachedLookupCoverId;
+            }
+        }
+
+        String logKey = title + "|" + artist + "|" + durMs + "|" + coverId + "|" + pbState;
+        boolean changed = !logKey.equals(lastLogKey);
+        if (changed) {
+            lastLogKey = logKey;
+            Log.i(TAG, "meta title=" + title + " artist=" + artist + " album=" + album
+                    + " dur=" + durMs + " pb=" + pbState + " hasCover=" + (finalBmp != null));
+        }
+
+        Snapshot prev = latest;
+        boolean snapChanged = changed || (prev == null && !title.isEmpty())
+                || (prev != null && !coverId.equals(prev.coverId));
+        latest = new Snapshot(title, artist, album, durMs, pbState, coverId, coverColor, finalBmp);
+        if (snapChanged) {
+            notifyUi();
+        }
+    }
+
+    private int queryPlaybackState(IBinder b) {
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(DESCRIPTOR);
+            b.transact(TX_GET_PLAYBACK_STATE, data, reply, 0);
+            reply.readException();
+            return reply.readInt();
+        } catch (Exception e) {
+            Log.w(TAG, "getPlaybackState failed: " + e.getMessage());
+            remote = null;
+            return 0;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private MediaMetadata queryMediaMetadata(IBinder b) {
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(DESCRIPTOR);
+            b.transact(TX_GET_MEDIA_METADATA, data, reply, 0);
+            reply.readException();
+            if (reply.readInt() != 0) {
+                return MediaMetadata.CREATOR.createFromParcel(reply);
+            }
+            return null;
+        } catch (Exception e) {
+            Log.w(TAG, "getMediaMetadata failed: " + e.getMessage());
+            remote = null;
+            return null;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private void notifyUi() {
+        if (mainUi != null && listener != null) {
+            mainUi.post(listener::onLocalMediaUpdated);
+        }
+    }
+
+    private static final class CoverLookupResult {
+        final String coverUrl;
+        final String referer;
+        final long durationMs;
+
+        CoverLookupResult(String coverUrl, String referer, long durationMs) {
+            this.coverUrl = coverUrl;
+            this.referer = referer;
+            this.durationMs = durationMs;
+        }
+    }
+
+    private static CoverLookupResult lookupCoverAndDuration(String title, String artist) {
+        String query = (artist != null && !artist.isEmpty()) ? (artist + " " + title) : title;
+        // 1) QQ Music public search (exact match with XiaoAi's built-in QQ Music catalog)
+        try {
+            String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=1&format=json&w="
+                    + URLEncoder.encode(query, "UTF-8");
+            String body = httpGetString(url, "https://y.qq.com/");
+            if (body != null && !body.isEmpty()) {
+                JSONObject root = new JSONObject(body);
+                JSONObject data = root.optJSONObject("data");
+                JSONObject songObj = data != null ? data.optJSONObject("song") : null;
+                JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
+                if (list != null && list.length() > 0) {
+                    JSONObject item = list.getJSONObject(0);
+                    String albummid = item.optString("albummid", "").trim();
+                    long durMs = item.optLong("interval", 0L) * 1000L;
+                    if (albummid.matches("[A-Za-z0-9]{1,32}")) {
+                        String cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + albummid + ".jpg";
+                        Log.i(TAG, "QQ cover hit albummid=" + albummid + " durMs=" + durMs);
+                        return new CoverLookupResult(cover, "https://y.qq.com/", durMs);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "QQ cover lookup failed: " + e.getMessage());
+        }
+        // 2) Fallback: iTunes Search API
+        try {
+            String url = "https://itunes.apple.com/search?media=music&limit=1&term="
+                    + URLEncoder.encode(query, "UTF-8");
+            String body = httpGetString(url, null);
+            if (body != null && !body.isEmpty()) {
+                JSONObject root = new JSONObject(body);
+                JSONArray arr = root.optJSONArray("results");
+                if (arr != null && arr.length() > 0) {
+                    JSONObject item = arr.getJSONObject(0);
+                    String art = item.optString("artworkUrl100", "").trim();
+                    long durMs = item.optLong("trackTimeMillis", 0L);
+                    if (!art.isEmpty()) {
+                        art = art.replace("100x100bb", "300x300bb");
+                        Log.i(TAG, "iTunes cover hit durMs=" + durMs);
+                        return new CoverLookupResult(art, null, durMs);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "iTunes cover lookup failed: " + e.getMessage());
+        }
+        return null;
+    }
+
+    private static String httpGetString(String urlStr, String referer) {
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(5000);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            if (referer != null) conn.setRequestProperty("Referer", referer);
+            conn.connect();
+            if (conn.getResponseCode() != 200) return null;
+            in = conn.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                total += n;
+                if (total > 512 * 1024) return null;
+                out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            Log.w(TAG, "httpGetString failed: " + e.getMessage());
+            return null;
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) {}
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static Bitmap fetchCoverBitmap(String urlStr) {
+        return fetchCoverBitmap(urlStr, null);
+    }
+
+    private static Bitmap fetchCoverBitmap(String urlStr, String referer) {
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(5000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            if (referer != null) conn.setRequestProperty("Referer", referer);
+            conn.connect();
+            if (conn.getResponseCode() != 200) return null;
+            in = conn.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                total += n;
+                if (total > MAX_COVER_BYTES) return null;
+                out.write(buf, 0, n);
+            }
+            byte[] raw = out.toByteArray();
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
+            int sample = 1;
+            int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+            while (maxDim / sample > MAX_COVER_PX * 2) sample *= 2;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
+            return bmp != null ? scaleDown(bmp, MAX_COVER_PX) : null;
+        } catch (Exception e) {
+            Log.w(TAG, "cover fetch failed: " + e.getMessage());
+            return null;
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) {}
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static Bitmap firstNonNullBmp(MediaMetadata md) {
+        String[] keys = {
+                MediaMetadata.METADATA_KEY_ART,
+                MediaMetadata.METADATA_KEY_ALBUM_ART,
+                MediaMetadata.METADATA_KEY_DISPLAY_ICON
+        };
+        for (String k : keys) {
+            try {
+                Bitmap bmp = md.getBitmap(k);
+                if (bmp != null && !bmp.isRecycled()) return bmp;
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static String safeStr(MediaMetadata md, String key) {
+        try {
+            String s = md.getString(key);
+            return s != null ? s.trim() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static String firstNonEmpty(String... vals) {
+        for (String v : vals) {
+            if (v != null && !v.isEmpty()) return v;
+        }
+        return "";
+    }
+
+    private static Bitmap scaleDown(Bitmap src, int maxPx) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        int m = Math.max(w, h);
+        if (m <= maxPx) {
+            return src.copy(Bitmap.Config.ARGB_8888, false);
+        }
+        float scale = (float) maxPx / m;
+        return Bitmap.createScaledBitmap(src, Math.max(1, Math.round(w * scale)),
+                Math.max(1, Math.round(h * scale)), true);
+    }
+
+    private static String extractAccentHex(Bitmap bmp, String fallback) {
+        if (bmp == null || bmp.isRecycled()) return fallback;
+        try {
+            Bitmap tiny = Bitmap.createScaledBitmap(bmp, 8, 8, true);
+            long r = 0, g = 0, b = 0;
+            int cnt = 0;
+            for (int y = 0; y < 8; y++) {
+                for (int x = 0; x < 8; x++) {
+                    int c = tiny.getPixel(x, y);
+                    r += Color.red(c);
+                    g += Color.green(c);
+                    b += Color.blue(c);
+                    cnt++;
+                }
+            }
+            if (tiny != bmp) tiny.recycle();
+            if (cnt == 0) return fallback;
+            int ar = (int) (r / cnt * 0.72f);
+            int ag = (int) (g / cnt * 0.72f);
+            int ab = (int) (b / cnt * 0.72f);
+            return String.format("#%02X%02X%02X", ar, ag, ab);
+        } catch (Exception ignored) {
+            return fallback;
+        }
+    }
+}

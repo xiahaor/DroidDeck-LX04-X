@@ -300,6 +300,10 @@ public class MainActivity extends Activity {
         // pages instead of a separate offline UI.
         restorePersistedConfig();
         ensureMicoMediaController();
+        micoRemoteMedia = new MicoRemoteMediaClient(this, ui, () -> {
+            if (!isFinishing() && !isDestroyed() && !replacedByNewInstance) refreshLiveMetrics();
+        });
+        micoRemoteMedia.start();
         LocalAdbBootstrap.ensureAsync(false);
         ui.postDelayed(localClockTick, Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L)));
 
@@ -334,6 +338,7 @@ public class MainActivity extends Activity {
     private android.media.browse.MediaBrowser micoBrowser = null;
     private android.media.session.MediaController micoController = null;
     private boolean micoBrowserConnecting = false;
+    private MicoRemoteMediaClient micoRemoteMedia = null;
 
     private final Runnable localClockTick = new Runnable() {
         @Override
@@ -642,6 +647,10 @@ public class MainActivity extends Activity {
         }
         ui.removeCallbacks(localClockTick);
         ui.removeCallbacks(localPomoTick);
+        if (micoRemoteMedia != null) {
+            micoRemoteMedia.stop();
+            micoRemoteMedia = null;
+        }
         if (micoBrowser != null) {
             try {
                 micoBrowser.disconnect();
@@ -4046,17 +4055,44 @@ public class MainActivity extends Activity {
         lastPcPlayingState = pcPlayingNow;
         lastLocalPlayingState = localActiveNow;
         boolean useLocal = shouldUseLocalMedia(localActiveNow);
+        Bitmap localCoverBmp = null;
         if (useLocal) {
             boolean shownPlaying = localOptimisticPlaying != null ? localOptimisticPlaying : localActiveNow;
+            MicoRemoteMediaClient.Snapshot snap = micoRemoteMedia != null ? micoRemoteMedia.getLatest() : null;
             DeckModels.MediaState lms = new DeckModels.MediaState();
             lms.active = shownPlaying;
-            lms.app = "本机音频";
-            lms.title = shownPlaying ? "本机播放中" : (localMediaActiveOnce ? "已暂停" : "本机音频");
-            lms.artist = "小爱 / 本机控制";
+            boolean hasMeta = snap != null && snap.title != null && !snap.title.isEmpty();
+            lms.app = hasMeta ? "小爱音乐" : "本机音频";
+            if (hasMeta) {
+                lms.title = snap.title;
+                if (snap.artist != null && !snap.artist.isEmpty()) {
+                    lms.artist = snap.artist;
+                } else if (snap.album != null && !snap.album.isEmpty()) {
+                    lms.artist = snap.album;
+                } else {
+                    lms.artist = shownPlaying ? "小爱音乐" : "已暂停";
+                }
+                if (snap.durationMs > 0) {
+                    long totalSec = snap.durationMs / 1000L;
+                    lms.durText = String.format(java.util.Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L);
+                } else {
+                    lms.durText = "";
+                }
+                if (snap.coverBitmap != null && !snap.coverBitmap.isRecycled()) {
+                    localCoverBmp = snap.coverBitmap;
+                    lms.coverId = snap.coverId;
+                    lms.coverColor = snap.coverColor;
+                } else {
+                    lms.coverColor = shownPlaying ? "#1D4ED8" : "#3B3044";
+                }
+            } else {
+                lms.title = shownPlaying ? "本机播放中" : (localMediaActiveOnce ? "已暂停" : "本机音频");
+                lms.artist = "小爱 / 本机控制";
+                lms.durText = "";
+                lms.coverColor = shownPlaying ? "#1D4ED8" : "#3B3044";
+            }
             lms.isPlaying = shownPlaying;
             lms.posText = "";
-            lms.durText = "";
-            lms.coverColor = shownPlaying ? "#1D4ED8" : "#3B3044";
             ms = lms;
         }
         if (!mediaSourcePills.isEmpty()) {
@@ -4100,7 +4136,9 @@ public class MainActivity extends Activity {
 
             boolean isVideo = "video".equals(ms.mediaType);
             String timeText = (ms.durText != null && !ms.durText.isEmpty())
-                    ? ((ms.posText != null ? ms.posText : "00:00") + " / " + ms.durText)
+                    ? ((ms.posText != null && !ms.posText.isEmpty())
+                            ? (ms.posText + " / " + ms.durText)
+                            : ms.durText)
                     : (ms.posText != null ? ms.posText : "");
 
             for (MediaBinding mb : mediaBindings) {
@@ -4218,8 +4256,10 @@ public class MainActivity extends Activity {
                     ).start();
                 }
                 int tint = safeColor(ms.coverColor, "#3B3044");
-                Bitmap activeBmp = (ms.coverId != null && !ms.coverId.isEmpty() && ms.coverId.equals(currentCoverId))
-                        ? currentCoverBitmap : null;
+                Bitmap activeBmp = useLocal
+                        ? localCoverBmp
+                        : ((ms.coverId != null && !ms.coverId.isEmpty() && ms.coverId.equals(currentCoverId))
+                                ? currentCoverBitmap : null);
                 if (mb.posterBackdrop != null) {
                     mb.posterBackdrop.setPoster(activeBmp, tint);
                 } else if (tint != mb.lastTint) {
