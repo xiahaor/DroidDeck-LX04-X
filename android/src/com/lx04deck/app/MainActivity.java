@@ -93,6 +93,8 @@ public class MainActivity extends Activity {
     private boolean fullscreenMediaMode = false;
     private boolean flipClockMode = false;
     private boolean appDrawerMode = false;
+    private float appDrawerPivotX = 0.5f;
+    private float appDrawerPivotY = 0.5f;
     private boolean kioskMode = false;
     /** True while the user is intentionally leaving via the 退出 button: suppress re-front. */
     private volatile boolean userExit = false;
@@ -662,6 +664,10 @@ public class MainActivity extends Activity {
                 popFolder();
                 return;
             }
+            if (appDrawerMode) {
+                closeAppDrawer();
+                return;
+            }
             appDrawerMode = false;
             fullscreenMediaMode = false;
             flipClockMode = false;
@@ -684,6 +690,10 @@ public class MainActivity extends Activity {
         // Returning to the deck (Home / launcher icon while running): leave the
         // app drawer and fullscreen overlays so the dashboard is visible again.
         if (appDrawerMode || fullscreenMediaMode || flipClockMode) {
+            if (appDrawerMode) {
+                closeAppDrawer();
+                return;
+            }
             appDrawerMode = false;
             fullscreenMediaMode = false;
             flipClockMode = false;
@@ -806,7 +816,7 @@ public class MainActivity extends Activity {
         exitPill = makeTopPill("退出", v -> exitKioskConfirm());
         exitPill.setVisibility(View.GONE);
         topBar.addView(exitPill);
-        topBar.addView(makeTopPill("应用", v -> openAppDrawer()));
+        topBar.addView(makeTopPill("应用", v -> openAppDrawerFrom(v)));
         topBar.addView(makeTopPill("夜", v -> toggleBrightness()));
         topBar.addView(makeTopPill("连", v -> showConnectDialog()));
 
@@ -5116,6 +5126,23 @@ public class MainActivity extends Activity {
     }
 
     private void openAppDrawer() {
+        openAppDrawerFrom(null);
+    }
+
+    private void openAppDrawerFrom(View anchor) {
+        if (anchor != null && gridHost != null && gridHost.getWidth() > 0 && gridHost.getHeight() > 0) {
+            int[] aLoc = new int[2];
+            int[] hLoc = new int[2];
+            anchor.getLocationOnScreen(aLoc);
+            gridHost.getLocationOnScreen(hLoc);
+            float cx = aLoc[0] + anchor.getWidth() * 0.5f - hLoc[0];
+            float cy = aLoc[1] + anchor.getHeight() * 0.5f - hLoc[1];
+            appDrawerPivotX = Math.max(0f, Math.min(1f, cx / gridHost.getWidth()));
+            appDrawerPivotY = Math.max(0f, Math.min(1f, cy / gridHost.getHeight()));
+        } else {
+            appDrawerPivotX = 0.5f;
+            appDrawerPivotY = 0.5f;
+        }
         refreshLocalApps(true);
         if (localApps.isEmpty()) {
             showFeedback("未找到可启动的应用");
@@ -5129,8 +5156,26 @@ public class MainActivity extends Activity {
 
     private void closeAppDrawer() {
         if (!appDrawerMode) return;
-        appDrawerMode = false;
-        renderCurrentView();
+        Runnable goBack = () -> {
+            appDrawerMode = false;
+            renderCurrentView();
+        };
+        if (gridHost != null && gridHost.getChildCount() > 0) {
+            View cur = gridHost.getChildAt(0);
+            cur.animate().cancel();
+            cur.setPivotX(cur.getWidth() * appDrawerPivotX);
+            cur.setPivotY(cur.getHeight() * appDrawerPivotY);
+            cur.animate()
+                    .scaleX(0.52f)
+                    .scaleY(0.52f)
+                    .alpha(0f)
+                    .setInterpolator(new DecelerateInterpolator(1.8f))
+                    .setDuration(220)
+                    .withEndAction(goBack)
+                    .start();
+        } else {
+            goBack.run();
+        }
     }
 
     private void launchLocalApp(String pkg, String activity) {
@@ -5306,11 +5351,24 @@ public class MainActivity extends Activity {
         wrap.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // Same spring zoom-in animation as the fullscreen music vinyl page, anchored at the clicked 应用 button/tile.
+        wrap.setScaleX(0.58f);
+        wrap.setScaleY(0.58f);
+        wrap.setAlpha(0.2f);
+        wrap.post(() -> {
+            wrap.setPivotX(wrap.getWidth() * appDrawerPivotX);
+            wrap.setPivotY(wrap.getHeight() * appDrawerPivotY);
+            wrap.animate().scaleX(1f).scaleY(1f).alpha(1f)
+                    .setInterpolator(new OvershootInterpolator(0.85f))
+                    .setDuration(300).start();
+        });
+
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(24)));
         View back = makeTopPill("‹ 返回", v -> closeAppDrawer());
+        back.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(24)));
         head.addView(back);
         TextView title = new TextView(this);
         title.setText("应用列表 · " + (localApps.isEmpty() ? "0" : String.valueOf(localApps.size())) + " 个");
@@ -5469,7 +5527,7 @@ public class MainActivity extends Activity {
                 return;
             }
             if (pkg.isEmpty()) {
-                openAppDrawer();
+                openAppDrawerFrom(card);
             } else {
                 launchLocalApp(pkg, b.appActivity);
             }
