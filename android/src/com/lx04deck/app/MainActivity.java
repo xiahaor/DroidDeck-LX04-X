@@ -741,6 +741,14 @@ public class MainActivity extends Activity {
                         | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
     }
 
+    private static void enableMarquee(TextView tv) {
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+        tv.setMarqueeRepeatLimit(-1);
+        tv.setHorizontallyScrolling(true);
+        tv.setSelected(true);
+    }
+
     private int dp(int v) {
         return (int) TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
@@ -2483,8 +2491,7 @@ public class MainActivity extends Activity {
         titleTv.setTextColor(Color.WHITE);
         titleTv.setTextSize(17);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setSingleLine(true);
-        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        enableMarquee(titleTv);
         titleCol.addView(titleTv);
 
         TextView artistTv = new TextView(this);
@@ -2603,8 +2610,7 @@ public class MainActivity extends Activity {
         titleTv.setTextColor(Color.WHITE);
         titleTv.setTextSize(14);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setSingleLine(true);
-        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        enableMarquee(titleTv);
         metaCol.addView(titleTv);
 
         LinearLayout subRow = new LinearLayout(this);
@@ -2743,8 +2749,7 @@ public class MainActivity extends Activity {
         titleTv.setTextSize(13);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
         titleTv.setShadowLayer(6f, 0f, 1f, Color.parseColor("#88000000"));
-        titleTv.setSingleLine(true);
-        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        enableMarquee(titleTv);
         titleTv.setPadding(dp(8), 0, dp(8), 0);
         titleTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         topRow.addView(titleTv);
@@ -3388,8 +3393,7 @@ public class MainActivity extends Activity {
         titleTv.setTextColor(Color.WHITE);
         titleTv.setTextSize(12.5f);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setSingleLine(true);
-        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        enableMarquee(titleTv);
         metaCol.addView(titleTv);
 
         TextView artistTv = new TextView(this);
@@ -4296,9 +4300,16 @@ public class MainActivity extends Activity {
 
             for (MediaBinding mb : mediaBindings) {
                 if (mb.appView != null) {
-                    mb.appView.setText((isVideo ? "🎬 " : "") + ms.app);
+                    String appTxt = (isVideo ? "🎬 " : "") + ms.app;
+                    if (!appTxt.contentEquals(mb.appView.getText())) mb.appView.setText(appTxt);
                 }
-                if (mb.titleView != null) mb.titleView.setText(ms.title);
+                if (mb.titleView != null) {
+                    String titleTxt = ms.title != null ? ms.title : "";
+                    if (!titleTxt.contentEquals(mb.titleView.getText())) {
+                        mb.titleView.setText(titleTxt);
+                    }
+                    if (!mb.titleView.isSelected()) mb.titleView.setSelected(true);
+                }
                 if (mb.artistView != null) {
                     if (mb.style == 3) {
                         mb.artistView.setText((ms.artist != null && !ms.artist.equals(ms.app))

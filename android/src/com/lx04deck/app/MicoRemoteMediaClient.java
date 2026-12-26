@@ -20,6 +20,9 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -29,7 +32,9 @@ import java.net.Socket;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -56,15 +61,22 @@ final class MicoRemoteMediaClient {
     private static final int HELPER_PORT = 18199;
     private static final int MAX_COVER_PX = 256;
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
+    private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
 
     static final class LyricLine {
         final long timeMs;
         final String text;
+        final String trans;
 
         LyricLine(long timeMs, String text) {
+            this(timeMs, text, "");
+        }
+
+        LyricLine(long timeMs, String text, String trans) {
             this.timeMs = timeMs;
             this.text = text;
+            this.trans = trans != null ? trans : "";
         }
     }
 
@@ -123,18 +135,24 @@ final class MicoRemoteMediaClient {
                 else break;
             }
             if (idx < 0) {
-                return new LyricSlice(
-                        "",
-                        lyrics.get(0).text,
-                        lyrics.size() > 1 ? lyrics.get(1).text : "",
-                        lyrics.size() > 2 ? lyrics.get(2).text : ""
-                );
+                LyricLine first = lyrics.get(0);
+                String n1 = !first.trans.isEmpty() ? first.trans : (lyrics.size() > 1 ? lyrics.get(1).text : "");
+                String n2 = !first.trans.isEmpty()
+                        ? (lyrics.size() > 1 ? lyrics.get(1).text : "")
+                        : (lyrics.size() > 2 ? lyrics.get(2).text : "");
+                return new LyricSlice("", first.text, n1, n2);
             }
+            LyricLine cur = lyrics.get(idx);
+            boolean hasTrans = !cur.trans.isEmpty() && !cur.trans.equals(cur.text);
+            String n1 = hasTrans ? cur.trans : (idx + 1 < lyrics.size() ? lyrics.get(idx + 1).text : "");
+            String n2 = hasTrans
+                    ? (idx + 1 < lyrics.size() ? lyrics.get(idx + 1).text : "")
+                    : (idx + 2 < lyrics.size() ? lyrics.get(idx + 2).text : "");
             return new LyricSlice(
                     idx > 0 ? lyrics.get(idx - 1).text : "",
-                    lyrics.get(idx).text,
-                    idx + 1 < lyrics.size() ? lyrics.get(idx + 1).text : "",
-                    idx + 2 < lyrics.size() ? lyrics.get(idx + 2).text : ""
+                    cur.text,
+                    n1,
+                    n2
             );
         }
     }
@@ -456,16 +474,35 @@ final class MicoRemoteMediaClient {
                 cachedLookupColor = "#1D4ED8";
                 cachedLookupDurMs = 0L;
                 cachedLookupLyrics = Collections.emptyList();
-                CoverLookupResult res = lookupCoverAndDuration(title, artist);
-                if (res != null) {
-                    cachedLookupDurMs = res.durationMs;
-                    if (res.lyrics != null) cachedLookupLyrics = res.lyrics;
-                    if (res.coverUrl != null && !res.coverUrl.isEmpty()) {
-                        Bitmap fetched = fetchCoverBitmap(res.coverUrl, res.referer);
-                        if (fetched != null) {
-                            cachedLookupBitmap = fetched;
-                            cachedLookupColor = extractAccentHex(fetched, "#1D4ED8");
-                            cachedLookupCoverId = "mico_lookup:" + lookupKey;
+                // 1) Check local disk cache first (<10ms, works offline for previously played songs)
+                DiskCacheEntry disk = loadDiskCache(lookupKey);
+                if (disk != null) {
+                    cachedLookupDurMs = disk.durationMs;
+                    cachedLookupLyrics = disk.lyrics;
+                    if (disk.coverBitmap != null) {
+                        cachedLookupBitmap = disk.coverBitmap;
+                        cachedLookupColor = extractAccentHex(disk.coverBitmap, "#1D4ED8");
+                        cachedLookupCoverId = "mico_cache:" + lookupKey;
+                    }
+                    Log.i(TAG, "disk cache hit durMs=" + disk.durationMs
+                            + " hasCover=" + (disk.coverBitmap != null)
+                            + " lyricLines=" + disk.lyrics.size());
+                } else {
+                    CoverLookupResult res = lookupCoverAndDuration(title, artist);
+                    if (res != null) {
+                        cachedLookupDurMs = res.durationMs;
+                        if (res.lyrics != null) cachedLookupLyrics = res.lyrics;
+                        Bitmap fetched = null;
+                        if (res.coverUrl != null && !res.coverUrl.isEmpty()) {
+                            fetched = fetchCoverBitmap(res.coverUrl, res.referer);
+                            if (fetched != null) {
+                                cachedLookupBitmap = fetched;
+                                cachedLookupColor = extractAccentHex(fetched, "#1D4ED8");
+                                cachedLookupCoverId = "mico_lookup:" + lookupKey;
+                            }
+                        }
+                        if (fetched != null || !res.lrcRaw.isEmpty() || res.durationMs > 0) {
+                            saveDiskCache(lookupKey, res.durationMs, res.lrcRaw, res.transRaw, fetched);
                         }
                     }
                 }
@@ -554,17 +591,139 @@ final class MicoRemoteMediaClient {
         final String referer;
         final long durationMs;
         final List<LyricLine> lyrics;
+        final String lrcRaw;
+        final String transRaw;
 
-        CoverLookupResult(String coverUrl, String referer, long durationMs, List<LyricLine> lyrics) {
+        CoverLookupResult(String coverUrl, String referer, long durationMs,
+                          List<LyricLine> lyrics, String lrcRaw, String transRaw) {
             this.coverUrl = coverUrl;
             this.referer = referer;
             this.durationMs = durationMs;
             this.lyrics = lyrics != null ? lyrics : Collections.emptyList();
+            this.lrcRaw = lrcRaw != null ? lrcRaw : "";
+            this.transRaw = transRaw != null ? transRaw : "";
+        }
+    }
+
+    private static final class DiskCacheEntry {
+        final long durationMs;
+        final List<LyricLine> lyrics;
+        final Bitmap coverBitmap;
+
+        DiskCacheEntry(long durationMs, List<LyricLine> lyrics, Bitmap coverBitmap) {
+            this.durationMs = durationMs;
+            this.lyrics = lyrics != null ? lyrics : Collections.emptyList();
+            this.coverBitmap = coverBitmap;
+        }
+    }
+
+    private File getCacheDir() {
+        File dir = new File(appCtx.getCacheDir(), "mico_media_cache");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private static String md5Hex(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("MD5");
+            byte[] dig = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(dig.length * 2);
+            for (byte b : dig) sb.append(String.format("%02x", b & 0xff));
+            return sb.toString();
+        } catch (Exception ignored) {
+            return String.valueOf(s.hashCode());
+        }
+    }
+
+    private DiskCacheEntry loadDiskCache(String lookupKey) {
+        try {
+            File dir = getCacheDir();
+            String key = md5Hex(lookupKey);
+            File metaFile = new File(dir, key + ".json");
+            File imgFile = new File(dir, key + ".jpg");
+            if (!metaFile.isFile() && !imgFile.isFile()) return null;
+            long now = System.currentTimeMillis();
+            long durMs = 0L;
+            List<LyricLine> lyrics = Collections.emptyList();
+            if (metaFile.isFile()) {
+                metaFile.setLastModified(now);
+                JSONObject obj = new JSONObject(readFileString(metaFile));
+                durMs = obj.optLong("durMs", 0L);
+                String lrcRaw = obj.optString("lrc", "");
+                String transRaw = obj.optString("trans", "");
+                if (!lrcRaw.isEmpty()) {
+                    lyrics = mergeLyricsWithTrans(parseLrc(lrcRaw), parseLrc(transRaw));
+                }
+            }
+            Bitmap bmp = null;
+            if (imgFile.isFile()) {
+                imgFile.setLastModified(now);
+                bmp = BitmapFactory.decodeFile(imgFile.getAbsolutePath());
+            }
+            if (bmp == null && lyrics.isEmpty() && durMs <= 0L) return null;
+            return new DiskCacheEntry(durMs, lyrics, bmp);
+        } catch (Exception e) {
+            Log.w(TAG, "disk cache read failed: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private void saveDiskCache(String lookupKey, long durMs, String lrcRaw, String transRaw, Bitmap bmp) {
+        try {
+            File dir = getCacheDir();
+            String key = md5Hex(lookupKey);
+            File metaFile = new File(dir, key + ".json");
+            JSONObject obj = new JSONObject();
+            obj.put("durMs", durMs);
+            obj.put("lrc", lrcRaw != null ? lrcRaw : "");
+            obj.put("trans", transRaw != null ? transRaw : "");
+            try (FileOutputStream fos = new FileOutputStream(metaFile)) {
+                fos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            if (bmp != null && !bmp.isRecycled()) {
+                File imgFile = new File(dir, key + ".jpg");
+                try (FileOutputStream fos = new FileOutputStream(imgFile)) {
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 86, fos);
+                }
+            }
+            trimDiskCache(dir);
+        } catch (Exception e) {
+            Log.w(TAG, "disk cache write failed: " + e.getMessage());
+        }
+    }
+
+    private static void trimDiskCache(File dir) {
+        File[] files = dir.listFiles();
+        if (files == null || files.length == 0) return;
+        long total = 0L;
+        for (File f : files) total += f.length();
+        if (total <= MAX_DISK_CACHE_BYTES) return;
+        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+        for (File f : files) {
+            if (total <= MAX_DISK_CACHE_BYTES) break;
+            long len = f.length();
+            if (f.delete()) total -= len;
+        }
+    }
+
+    private static String readFileString(File f) throws Exception {
+        try (FileInputStream fis = new FileInputStream(f);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = fis.read(buf)) >= 0) out.write(buf, 0, n);
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
         }
     }
 
     private static CoverLookupResult lookupCoverAndDuration(String title, String artist) {
         String query = (artist != null && !artist.isEmpty()) ? (artist + " " + title) : title;
+        String cover = "";
+        String referer = null;
+        long durMs = 0L;
+        String lrcRaw = "";
+        String transRaw = "";
+
         // 1) QQ Music public search (exact match with XiaoAi's built-in QQ Music catalog)
         try {
             String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=1&format=json&w="
@@ -579,63 +738,146 @@ final class MicoRemoteMediaClient {
                     JSONObject item = list.getJSONObject(0);
                     String albummid = item.optString("albummid", "").trim();
                     String songmid = item.optString("songmid", "").trim();
-                    long durMs = item.optLong("interval", 0L) * 1000L;
-                    String cover = albummid.matches("[A-Za-z0-9]{1,32}")
-                            ? ("https://y.gtimg.cn/music/photo_new/T002R300x300M000" + albummid + ".jpg")
-                            : "";
-                    List<LyricLine> lyrics = Collections.emptyList();
+                    durMs = item.optLong("interval", 0L) * 1000L;
+                    if (albummid.matches("[A-Za-z0-9]{1,32}")) {
+                        cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + albummid + ".jpg";
+                        referer = "https://y.qq.com/";
+                    }
                     if (songmid.matches("[A-Za-z0-9]{1,32}")) {
-                        lyrics = fetchQqLyrics(songmid);
+                        String[] qqPair = fetchQqLyricsRaw(songmid);
+                        lrcRaw = qqPair[0];
+                        transRaw = qqPair[1];
                     }
-                    if (!cover.isEmpty() || !lyrics.isEmpty() || durMs > 0) {
-                        Log.i(TAG, "QQ hit albummid=" + albummid + " songmid=" + songmid
-                                + " durMs=" + durMs + " lyricLines=" + lyrics.size());
-                        return new CoverLookupResult(cover, "https://y.qq.com/", durMs, lyrics);
-                    }
+                    Log.i(TAG, "QQ hit albummid=" + albummid + " songmid=" + songmid
+                            + " durMs=" + durMs + " lrcLen=" + lrcRaw.length() + " transLen=" + transRaw.length());
                 }
             }
         } catch (Exception e) {
             Log.w(TAG, "QQ lookup failed: " + e.getMessage());
         }
-        // 2) Fallback: iTunes Search API (cover + duration)
-        try {
-            String url = "https://itunes.apple.com/search?media=music&limit=1&term="
-                    + URLEncoder.encode(query, "UTF-8");
-            String body = httpGetString(url, null);
-            if (body != null && !body.isEmpty()) {
-                JSONObject root = new JSONObject(body);
-                JSONArray arr = root.optJSONArray("results");
-                if (arr != null && arr.length() > 0) {
-                    JSONObject item = arr.getJSONObject(0);
-                    String art = item.optString("artworkUrl100", "").trim();
-                    long durMs = item.optLong("trackTimeMillis", 0L);
-                    if (!art.isEmpty()) {
-                        art = art.replace("100x100bb", "300x300bb");
-                        Log.i(TAG, "iTunes cover hit durMs=" + durMs);
-                        return new CoverLookupResult(art, null, durMs, Collections.emptyList());
+
+        // 2) NetEase public lyric API for bilingual Chinese translations (and fallback lyrics)
+        if (transRaw.isEmpty() || lrcRaw.isEmpty()) {
+            String[] nePair = fetchNeteaseLyricsRaw(title, artist);
+            if (lrcRaw.isEmpty() && !nePair[0].isEmpty()) {
+                lrcRaw = nePair[0];
+            }
+            if (transRaw.isEmpty() && !nePair[1].isEmpty()) {
+                transRaw = nePair[1];
+                Log.i(TAG, "NetEase tlyric hit transLen=" + transRaw.length());
+            }
+        }
+
+        // 3) Fallback: iTunes Search API for cover + duration if QQ missed
+        if (cover.isEmpty()) {
+            try {
+                String url = "https://itunes.apple.com/search?media=music&limit=1&term="
+                        + URLEncoder.encode(query, "UTF-8");
+                String body = httpGetString(url, null);
+                if (body != null && !body.isEmpty()) {
+                    JSONObject root = new JSONObject(body);
+                    JSONArray arr = root.optJSONArray("results");
+                    if (arr != null && arr.length() > 0) {
+                        JSONObject item = arr.getJSONObject(0);
+                        String art = item.optString("artworkUrl100", "").trim();
+                        if (durMs <= 0L) durMs = item.optLong("trackTimeMillis", 0L);
+                        if (!art.isEmpty()) {
+                            cover = art.replace("100x100bb", "300x300bb");
+                            referer = null;
+                            Log.i(TAG, "iTunes cover hit durMs=" + durMs);
+                        }
                     }
                 }
+            } catch (Exception e) {
+                Log.w(TAG, "iTunes cover lookup failed: " + e.getMessage());
             }
-        } catch (Exception e) {
-            Log.w(TAG, "iTunes cover lookup failed: " + e.getMessage());
         }
-        return null;
+
+        List<LyricLine> merged = !lrcRaw.isEmpty()
+                ? mergeLyricsWithTrans(parseLrc(lrcRaw), parseLrc(transRaw))
+                : Collections.emptyList();
+        if (cover.isEmpty() && merged.isEmpty() && durMs <= 0L) return null;
+        return new CoverLookupResult(cover, referer, durMs, merged, lrcRaw, transRaw);
     }
 
-    private static List<LyricLine> fetchQqLyrics(String songmid) {
+    private static String[] fetchQqLyricsRaw(String songmid) {
         try {
             String url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid="
                     + URLEncoder.encode(songmid, "UTF-8") + "&format=json&nobase64=1";
             String body = httpGetString(url, "https://y.qq.com/");
-            if (body == null || body.isEmpty()) return Collections.emptyList();
+            if (body == null || body.isEmpty()) return new String[]{"", ""};
             JSONObject obj = new JSONObject(body);
-            String lrc = obj.optString("lyric", "");
-            if (lrc.isEmpty()) return Collections.emptyList();
-            return parseLrc(decodeHtmlEntities(lrc));
+            String lrc = decodeHtmlEntities(obj.optString("lyric", ""));
+            String trans = decodeHtmlEntities(obj.optString("trans", ""));
+            return new String[]{lrc, trans};
         } catch (Exception e) {
             Log.w(TAG, "QQ lyric fetch failed: " + e.getMessage());
-            return Collections.emptyList();
+            return new String[]{"", ""};
         }
+    }
+
+    private static String[] fetchNeteaseLyricsRaw(String title, String artist) {
+        try {
+            String query = (artist != null && !artist.isEmpty()) ? (artist + " " + title) : title;
+            String surl = "https://music.163.com/api/search/get?type=1&limit=3&s="
+                    + URLEncoder.encode(query, "UTF-8");
+            String sbody = httpGetString(surl, "https://music.163.com/");
+            if (sbody == null || sbody.isEmpty()) return new String[]{"", ""};
+            JSONObject root = new JSONObject(sbody);
+            JSONObject res = root.optJSONObject("result");
+            JSONArray songs = res != null ? res.optJSONArray("songs") : null;
+            if (songs == null || songs.length() == 0) return new String[]{"", ""};
+            long pickedId = songs.getJSONObject(0).optLong("id", 0L);
+            String normTitle = title.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+            for (int i = 0; i < songs.length(); i++) {
+                JSONObject s = songs.getJSONObject(i);
+                String name = s.optString("name", "").toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                if (!normTitle.isEmpty() && (name.equals(normTitle) || name.contains(normTitle) || normTitle.contains(name))) {
+                    pickedId = s.optLong("id", pickedId);
+                    break;
+                }
+            }
+            if (pickedId <= 0L) return new String[]{"", ""};
+            String lurl = "https://music.163.com/api/song/lyric?id=" + pickedId + "&lv=1&tv=1";
+            String lbody = httpGetString(lurl, "https://music.163.com/");
+            if (lbody == null || lbody.isEmpty()) return new String[]{"", ""};
+            JSONObject lroot = new JSONObject(lbody);
+            JSONObject lrcObj = lroot.optJSONObject("lrc");
+            JSONObject tlObj = lroot.optJSONObject("tlyric");
+            String lrc = lrcObj != null ? lrcObj.optString("lyric", "") : "";
+            String trans = tlObj != null ? tlObj.optString("lyric", "") : "";
+            return new String[]{lrc, trans};
+        } catch (Exception e) {
+            Log.w(TAG, "NetEase lyric fetch failed: " + e.getMessage());
+            return new String[]{"", ""};
+        }
+    }
+
+    private static List<LyricLine> mergeLyricsWithTrans(List<LyricLine> orig, List<LyricLine> trans) {
+        if (orig == null || orig.isEmpty()) return Collections.emptyList();
+        if (trans == null || trans.isEmpty()) return orig;
+        List<LyricLine> merged = new ArrayList<>(orig.size());
+        int ti = 0;
+        for (LyricLine o : orig) {
+            while (ti + 1 < trans.size() && trans.get(ti).timeMs < o.timeMs - 550L) {
+                ti++;
+            }
+            String bestTrans = "";
+            long bestDiff = 551L;
+            for (int j = Math.max(0, ti - 1); j < Math.min(trans.size(), ti + 3); j++) {
+                LyricLine tr = trans.get(j);
+                long diff = Math.abs(tr.timeMs - o.timeMs);
+                if (diff < bestDiff) {
+                    String tt = tr.text != null ? tr.text.trim() : "";
+                    if (!tt.isEmpty() && !"//".equals(tt)) {
+                        bestDiff = diff;
+                        bestTrans = tt;
+                    }
+                }
+            }
+            merged.add(new LyricLine(o.timeMs, o.text, bestTrans));
+        }
+        return merged;
     }
 
     private static List<LyricLine> parseLrc(String lrc) {
