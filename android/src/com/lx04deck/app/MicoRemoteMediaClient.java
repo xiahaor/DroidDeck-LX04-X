@@ -68,7 +68,7 @@ final class MicoRemoteMediaClient {
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
     private static final long INCOMPLETE_RETRY_COOLDOWN_MS = 30L * 60L * 1000L;
-    private static final int CACHE_SCHEMA_VERSION = 10;
+    private static final int CACHE_SCHEMA_VERSION = 11;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
     private static final Pattern PART_NUM_PAT = Pattern.compile("(?:\\bpart|\\bpt|\\bvol|第)[\\s.\\-_]*([0-9]+|[ivx]+)(?![a-z0-9])");
 
@@ -1110,13 +1110,15 @@ final class MicoRemoteMediaClient {
 
             Future<String[]> qqLrcFut = (needLyrics && (!fMusicId.isEmpty() || (!fSongmid.isEmpty() && fSongmid.matches("[A-Za-z0-9]{1,32}"))))
                     ? pool.submit(() -> {
-                        String[] pair = !fMusicId.isEmpty()
-                                ? fetchQqLyricsByMusicId(fMusicId)
-                                : fetchQqLyricsRaw(fSongmid);
-                        // Show exact QQ-timed lyrics immediately before NetEase translation finishes!
+                        String[] pair = fetchQqLyricsMusicu(fMusicId, fSongmid);
+                        if (pair[0].isEmpty()) {
+                            pair = !fMusicId.isEmpty()
+                                    ? fetchQqLyricsByMusicId(fMusicId)
+                                    : fetchQqLyricsRaw(fSongmid);
+                        }
                         if (!pair[0].isEmpty()) {
                             List<LyricLine> quickLines = !pair[1].isEmpty()
-                                    ? mergeLyricsWithTrans(parseLrc(pair[0]), parseLrc(pair[1]))
+                                    ? mergeLyricsWithTrans(parseLrc(pair[0]), parseLrc(pair[1]), 250L)
                                     : parseLrc(pair[0]);
                             if (!quickLines.isEmpty()) {
                                 postLookupPatch(gen, lookupKey, targetDurMs, null, quickLines);
@@ -1125,20 +1127,22 @@ final class MicoRemoteMediaClient {
                         return pair;
                     }) : null;
 
-            Future<String[]> neLrcFut = needLyrics
-                    ? pool.submit(() -> fetchNeteaseLyricsRaw(title, artist, targetDurMs))
-                    : null;
-
             Bitmap finalBmp = existingBmp;
             List<LyricLine> finalLyrics = existingLyrics != null ? existingLyrics : Collections.emptyList();
             try {
                 String[] qqPair = qqLrcFut != null ? qqLrcFut.get() : new String[]{"", ""};
-                String[] nePair = neLrcFut != null ? neLrcFut.get() : new String[]{"", ""};
                 if (needLyrics && started && gen == lookupGen.get()) {
                     List<LyricLine> merged = Collections.emptyList();
                     if (!qqPair[0].isEmpty() && !qqPair[1].isEmpty()) {
-                        merged = mergeLyricsWithTrans(parseLrc(qqPair[0]), parseLrc(qqPair[1]));
-                    } else {
+                        // Official QQ musicu.fcg lyric + trans share identical timestamps (0ms drift).
+                        merged = mergeLyricsWithTrans(parseLrc(qqPair[0]), parseLrc(qqPair[1]), 250L);
+                        int hits = 0;
+                        for (LyricLine ln : merged) if (!ln.trans.isEmpty()) hits++;
+                        Log.i(TAG, "QQ musicu bilingual hit lines=" + merged.size()
+                                + " transHits=" + hits + " cost=" + (SystemClock.elapsedRealtime() - startMs) + "ms");
+                    } else if (qqPair[0].isEmpty() || qqPair[1].isEmpty()) {
+                        // Fallback to NetEase only when QQ lacks lyrics or official translation.
+                        String[] nePair = fetchNeteaseLyricsRaw(title, artist, targetDurMs);
                         List<LyricLine> neMerged = !nePair[0].isEmpty()
                                 ? mergeLyricsWithTrans(parseLrc(nePair[0]), parseLrc(nePair[1]), 500L)
                                 : Collections.emptyList();
@@ -1148,7 +1152,7 @@ final class MicoRemoteMediaClient {
                                 merged = projectTransOntoMaster(qqLines, neMerged);
                                 int hits = 0;
                                 for (LyricLine ln : merged) if (!ln.trans.isEmpty()) hits++;
-                                Log.i(TAG, "QQ-clocked bilingual merge lines=" + merged.size()
+                                Log.i(TAG, "QQ+NetEase fallback merge lines=" + merged.size()
                                         + " transHits=" + hits + " cost=" + (SystemClock.elapsedRealtime() - startMs) + "ms");
                             } else {
                                 merged = qqLines;
@@ -1486,6 +1490,98 @@ final class MicoRemoteMediaClient {
 
         if (cover.isEmpty() && merged.isEmpty() && durMs <= 0L) return null;
         return new CoverLookupResult(cover, referer, durMs, merged);
+    }
+
+    private static String[] fetchQqLyricsMusicu(String musicId, String songmid) {
+        try {
+            JSONObject param = new JSONObject();
+            if (musicId != null && musicId.matches("\\d{1,20}")) {
+                param.put("songID", Long.parseLong(musicId));
+            } else if (songmid != null && songmid.matches("[A-Za-z0-9]{1,32}")) {
+                param.put("songMID", songmid);
+            } else {
+                return new String[]{"", ""};
+            }
+            param.put("trans", 1);
+            param.put("roma", 0);
+            param.put("qrc", 0);
+            JSONObject comm = new JSONObject().put("ct", 24).put("cv", 0);
+            JSONObject reqObj = new JSONObject()
+                    .put("module", "music.musichallSong.PlayLyricInfo")
+                    .put("method", "GetPlayLyricInfo")
+                    .put("param", param);
+            String payload = new JSONObject().put("comm", comm).put("req", reqObj).toString();
+            String body = httpPostJson("https://u.y.qq.com/cgi-bin/musicu.fcg", payload, "https://y.qq.com/");
+            if (body == null || body.isEmpty()) return new String[]{"", ""};
+            JSONObject root = new JSONObject(body);
+            JSONObject r = root.optJSONObject("req");
+            JSONObject data = (r != null && r.optInt("code", -1) == 0) ? r.optJSONObject("data") : null;
+            if (data == null) return new String[]{"", ""};
+            String lrcB64 = data.optString("lyric", "");
+            String transB64 = data.optString("trans", "");
+            String lrc = !lrcB64.isEmpty()
+                    ? decodeHtmlEntities(new String(Base64.decode(lrcB64, Base64.DEFAULT), StandardCharsets.UTF_8))
+                    : "";
+            String trans = !transB64.isEmpty()
+                    ? decodeHtmlEntities(new String(Base64.decode(transB64, Base64.DEFAULT), StandardCharsets.UTF_8))
+                    : "";
+            if (lrc.contains("没有填词的纯音乐") || lrc.contains("纯音乐，请欣赏")) {
+                return new String[]{"", ""};
+            }
+            if (!trans.isEmpty()) {
+                // Drop QQ/TME copyright banner lines in translation track
+                StringBuilder clean = new StringBuilder(trans.length());
+                for (String row : trans.split("\\r?\\n")) {
+                    if (row.contains("享有本翻译作品的著作权") || row.contains("以下歌词翻译由") || row.contains("翻译由")) {
+                        continue;
+                    }
+                    clean.append(row).append('\n');
+                }
+                trans = clean.toString();
+            }
+            return new String[]{lrc, trans};
+        } catch (Exception e) {
+            Log.w(TAG, "QQ musicu lyric fetch failed: " + e.getMessage());
+            return new String[]{"", ""};
+        }
+    }
+
+    private static String httpPostJson(String urlStr, String jsonBody, String referer) {
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(5000);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            conn.setRequestProperty("Content-Type", "application/json");
+            if (referer != null) conn.setRequestProperty("Referer", referer);
+            byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+                os.flush();
+            }
+            if (conn.getResponseCode() != 200) return null;
+            in = conn.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                total += n;
+                if (total > 512 * 1024) return null;
+                out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            Log.w(TAG, "httpPostJson failed: " + e.getMessage());
+            return null;
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) {}
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private static String[] fetchQqLyricsByMusicId(String musicId) {
