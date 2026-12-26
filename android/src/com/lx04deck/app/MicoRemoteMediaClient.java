@@ -62,7 +62,9 @@ final class MicoRemoteMediaClient {
     private static final int MAX_COVER_PX = 256;
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
+    private static final int CACHE_SCHEMA_VERSION = 2;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
+    private static final Pattern PART_NUM_PAT = Pattern.compile("(?:\\bpart|\\bpt|\\bvol|第)[\\s.\\-_]*([0-9]+|[ivx]+)(?![a-z0-9])");
 
     static final class LyricLine {
         final long timeMs;
@@ -125,6 +127,15 @@ final class MicoRemoteMediaClient {
 
         boolean hasLyrics() {
             return lyrics != null && !lyrics.isEmpty();
+        }
+
+        long nextLineDelayMs(long posMs) {
+            if (!hasLyrics()) return -1L;
+            for (int i = 0; i < lyrics.size(); i++) {
+                long t = lyrics.get(i).timeMs;
+                if (t > posMs) return t - posMs;
+            }
+            return -1L;
         }
 
         LyricSlice sliceAt(long posMs) {
@@ -281,22 +292,30 @@ final class MicoRemoteMediaClient {
 
     private void maybeSyncAudioFlingerPosition(long durationMs, boolean playingNow, boolean force) {
         long now = SystemClock.elapsedRealtime();
-        if (!force && lastAudioPosSyncElapsedMs > 0L && now - lastAudioPosSyncElapsedMs < 5000L) {
+        if (!force && lastAudioPosSyncElapsedMs > 0L && now - lastAudioPosSyncElapsedMs < 3500L) {
             return;
         }
-        lastAudioPosSyncElapsedMs = now;
+        long t0 = now;
         long hwPosMs = queryAudioFlingerPosMs();
-        if (hwPosMs < 0L) return;
+        long t1 = SystemClock.elapsedRealtime();
+        if (hwPosMs < 0L) {
+            // Retry soon if AudioTrack wasn't ready yet (e.g. right after track switch).
+            lastAudioPosSyncElapsedMs = t1 - 2500L;
+            return;
+        }
+        lastAudioPosSyncElapsedMs = t1;
+        long halfRtt = Math.max(0L, Math.min(250L, (t1 - t0) / 2L));
+        if (playingNow) hwPosMs += halfRtt;
         if (durationMs > 0L && hwPosMs > durationMs + 5000L) return;
         if (durationMs > 0L && hwPosMs > durationMs) hwPosMs = durationMs;
         long est = getEstimatedPositionMs();
         synchronized (this) {
             accumulatedPosMs = hwPosMs;
             posIsPlaying = playingNow;
-            playingSinceElapsedMs = playingNow ? SystemClock.elapsedRealtime() : 0L;
+            playingSinceElapsedMs = playingNow ? t1 : 0L;
         }
-        if (force || Math.abs(hwPosMs - est) >= 1500L) {
-            Log.i(TAG, "audiopos synced hwPosMs=" + hwPosMs + " (was est=" + est + ")");
+        if (force || Math.abs(hwPosMs - est) >= 600L) {
+            Log.i(TAG, "audiopos synced hwPosMs=" + hwPosMs + " (was est=" + est + " rtt=" + (t1 - t0) + "ms)");
             notifyUi();
         }
     }
@@ -664,6 +683,11 @@ final class MicoRemoteMediaClient {
             if (metaFile.isFile()) {
                 metaFile.setLastModified(now);
                 JSONObject obj = new JSONObject(readFileString(metaFile));
+                if (obj.optInt("v", 1) < CACHE_SCHEMA_VERSION) {
+                    metaFile.delete();
+                    imgFile.delete();
+                    return null;
+                }
                 durMs = obj.optLong("durMs", 0L);
                 String lrcRaw = obj.optString("lrc", "");
                 String transRaw = obj.optString("trans", "");
@@ -690,6 +714,7 @@ final class MicoRemoteMediaClient {
             String key = md5Hex(lookupKey);
             File metaFile = new File(dir, key + ".json");
             JSONObject obj = new JSONObject();
+            obj.put("v", CACHE_SCHEMA_VERSION);
             obj.put("durMs", durMs);
             obj.put("lrc", lrcRaw != null ? lrcRaw : "");
             obj.put("trans", transRaw != null ? transRaw : "");
@@ -774,7 +799,7 @@ final class MicoRemoteMediaClient {
 
         // 2) NetEase public lyric API for exact-aligned bilingual (lrc + tlyric) pair (and fallback lyrics)
         if (transRaw.isEmpty() || lrcRaw.isEmpty()) {
-            String[] nePair = fetchNeteaseLyricsRaw(title, artist);
+            String[] nePair = fetchNeteaseLyricsRaw(title, artist, durMs);
             if (!nePair[1].isEmpty() && !nePair[0].isEmpty()) {
                 // Keep NetEase lrc + tlyric together so original and translation share the exact same timestamps.
                 lrcRaw = nePair[0];
@@ -839,10 +864,33 @@ final class MicoRemoteMediaClient {
         }
     }
 
-    private static String[] fetchNeteaseLyricsRaw(String title, String artist) {
+    private static String normalizeTitleBase(String s) {
+        if (s == null) return "";
+        String t = s.toLowerCase();
+        // Remove parenthetical edition tags such as "(Original Version)", "(feat. ...)", "(Remastered)"
+        t = t.replaceAll("[(\\[（【][^)\\]）】]*(version|ver\\.?|feat\\.?|ft\\.?|remaster|mix|edit|live|radio|mono|stereo|deluxe|bonus|explicit)[^)\\]）】]*[)\\]）】]", " ");
+        t = t.replaceAll("\\bpart\\b", "pt");
+        return t.replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+    }
+
+    private static String extractPartToken(String s) {
+        if (s == null) return "";
+        Matcher m = PART_NUM_PAT.matcher(s.toLowerCase());
+        if (!m.find()) return "";
+        String tok = m.group(1);
+        if ("i".equals(tok)) return "1";
+        if ("ii".equals(tok)) return "2";
+        if ("iii".equals(tok)) return "3";
+        if ("iv".equals(tok)) return "4";
+        if ("v".equals(tok)) return "5";
+        if ("vi".equals(tok)) return "6";
+        return tok;
+    }
+
+    private static String[] fetchNeteaseLyricsRaw(String title, String artist, long targetDurMs) {
         try {
             String query = (artist != null && !artist.isEmpty()) ? (artist + " " + title) : title;
-            String surl = "https://music.163.com/api/search/get?type=1&limit=3&s="
+            String surl = "https://music.163.com/api/search/get?type=1&limit=6&s="
                     + URLEncoder.encode(query, "UTF-8");
             String sbody = httpGetString(surl, "https://music.163.com/");
             if (sbody == null || sbody.isEmpty()) return new String[]{"", ""};
@@ -850,17 +898,96 @@ final class MicoRemoteMediaClient {
             JSONObject res = root.optJSONObject("result");
             JSONArray songs = res != null ? res.optJSONArray("songs") : null;
             if (songs == null || songs.length() == 0) return new String[]{"", ""};
-            long pickedId = songs.getJSONObject(0).optLong("id", 0L);
-            String normTitle = title.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+
+            String wantTitleExact = title.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+            String wantTitleBase = normalizeTitleBase(title);
+            String wantPart = extractPartToken(title);
+            String wantArtist = artist != null ? artist.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "") : "";
+
+            long pickedId = 0L;
+            String pickedName = "";
+            long pickedDur = 0L;
+            int bestScore = Integer.MIN_VALUE;
+
             for (int i = 0; i < songs.length(); i++) {
                 JSONObject s = songs.getJSONObject(i);
-                String name = s.optString("name", "").toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
-                if (!normTitle.isEmpty() && (name.equals(normTitle) || name.contains(normTitle) || normTitle.contains(name))) {
-                    pickedId = s.optLong("id", pickedId);
-                    break;
+                long id = s.optLong("id", 0L);
+                if (id <= 0L) continue;
+                String rawName = s.optString("name", "");
+                String candExact = rawName.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                String candBase = normalizeTitleBase(rawName);
+                String candPart = extractPartToken(rawName);
+                long candDur = s.optLong("duration", 0L);
+
+                int score = 0;
+                // Title match (avoid short prefix like "luvsic" hijacking "luvsicpart2")
+                if (!wantTitleExact.isEmpty() && candExact.equals(wantTitleExact)) {
+                    score += 120;
+                } else if (!wantTitleBase.isEmpty() && candBase.equals(wantTitleBase)) {
+                    score += 100;
+                } else if (!wantTitleBase.isEmpty() && !candBase.isEmpty()) {
+                    int minLen = Math.min(wantTitleBase.length(), candBase.length());
+                    int maxLen = Math.max(wantTitleBase.length(), candBase.length());
+                    if ((candBase.contains(wantTitleBase) || wantTitleBase.contains(candBase)) && minLen * 10 >= maxLen * 6) {
+                        score += 55;
+                    } else if (candBase.contains(wantTitleBase) || wantTitleBase.contains(candBase)) {
+                        score += 15;
+                    } else {
+                        score -= 40;
+                    }
+                }
+
+                // Part/sequel number must agree so Part 1 never hijacks Part 2
+                if (!wantPart.isEmpty() || !candPart.isEmpty()) {
+                    if (wantPart.equals(candPart)) {
+                        score += 80;
+                    } else {
+                        score -= 200;
+                    }
+                }
+
+                // Artist match
+                if (!wantArtist.isEmpty()) {
+                    JSONArray arts = s.optJSONArray("artists");
+                    boolean artistHit = false;
+                    if (arts != null) {
+                        for (int j = 0; j < arts.length(); j++) {
+                            String an = arts.getJSONObject(j).optString("name", "")
+                                    .toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                            if (!an.isEmpty() && (an.equals(wantArtist) || an.contains(wantArtist) || wantArtist.contains(an))) {
+                                artistHit = true;
+                                break;
+                            }
+                        }
+                    }
+                    score += artistHit ? 40 : -30;
+                }
+
+                // Duration closeness
+                if (targetDurMs > 0L && candDur > 0L) {
+                    long diff = Math.abs(candDur - targetDurMs);
+                    if (diff <= 2000L) score += 60;
+                    else if (diff <= 5000L) score += 35;
+                    else if (diff <= 10000L) score += 10;
+                    else if (diff > 15000L) score -= 60;
+                }
+
+                // Tie-break slightly toward earlier search rank
+                score -= i;
+                if (score > bestScore) {
+                    bestScore = score;
+                    pickedId = id;
+                    pickedName = rawName;
+                    pickedDur = candDur;
                 }
             }
-            if (pickedId <= 0L) return new String[]{"", ""};
+
+            if (pickedId <= 0L || bestScore < 20) {
+                Log.w(TAG, "NetEase no confident match for title=" + title + " bestScore=" + bestScore);
+                return new String[]{"", ""};
+            }
+            Log.i(TAG, "NetEase picked id=" + pickedId + " name=" + pickedName
+                    + " dur=" + pickedDur + " score=" + bestScore);
             String lurl = "https://music.163.com/api/song/lyric?id=" + pickedId + "&lv=1&tv=1";
             String lbody = httpGetString(lurl, "https://music.163.com/");
             if (lbody == null || lbody.isEmpty()) return new String[]{"", ""};

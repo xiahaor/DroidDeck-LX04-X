@@ -377,13 +377,18 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             if (isFinishing() || isDestroyed() || replacedByNewInstance) return;
+            long nextDelay = 450L;
             if (micoRemoteMedia != null) {
                 MicoRemoteMediaClient.Snapshot snap = micoRemoteMedia.getLatest();
                 if (snap != null && snap.playbackState == 3 && snap.hasLyrics()) {
                     refreshLiveMetrics();
+                    long rem = snap.nextLineDelayMs(micoRemoteMedia.getEstimatedPositionMs());
+                    if (rem > 0L) {
+                        nextDelay = Math.max(40L, Math.min(450L, rem + 15L));
+                    }
                 }
             }
-            ui.postDelayed(this, 600L);
+            ui.postDelayed(this, nextDelay);
         }
     };
 
@@ -4369,38 +4374,38 @@ public class MainActivity extends Activity {
                                 ? Color.WHITE : Color.parseColor("#7DD3FC"));
                         if (lyricChanged && hasLyric) {
                             mb.lyricView.animate().cancel();
-                            mb.lyricView.setTranslationY(mb.style == 2 ? dp(10) : dp(18));
-                            mb.lyricView.setAlpha(0.15f);
-                            mb.lyricView.setScaleX(0.94f);
-                            mb.lyricView.setScaleY(0.94f);
+                            mb.lyricView.setTranslationY(mb.style == 2 ? dp(7) : dp(10));
+                            mb.lyricView.setAlpha(0.45f);
+                            mb.lyricView.setScaleX(0.96f);
+                            mb.lyricView.setScaleY(0.96f);
                             mb.lyricView.animate()
                                     .translationY(0f)
                                     .alpha(1f)
                                     .scaleX(1f)
                                     .scaleY(1f)
                                     .setInterpolator(new DecelerateInterpolator(2.2f))
-                                    .setDuration(280)
+                                    .setDuration(150)
                                     .start();
                             if (mb.lyricPrevView != null) {
                                 mb.lyricPrevView.animate().cancel();
-                                mb.lyricPrevView.setTranslationY(dp(10));
-                                mb.lyricPrevView.setAlpha(0.9f);
+                                mb.lyricPrevView.setTranslationY(dp(6));
+                                mb.lyricPrevView.setAlpha(0.85f);
                                 mb.lyricPrevView.animate()
                                         .translationY(0f)
                                         .alpha(0.45f)
                                         .setInterpolator(new DecelerateInterpolator(1.8f))
-                                        .setDuration(260)
+                                        .setDuration(140)
                                         .start();
                             }
                             if (mb.lyricNextView != null) {
                                 mb.lyricNextView.animate().cancel();
-                                mb.lyricNextView.setTranslationY(dp(10));
-                                mb.lyricNextView.setAlpha(0.2f);
+                                mb.lyricNextView.setTranslationY(dp(6));
+                                mb.lyricNextView.setAlpha(0.4f);
                                 mb.lyricNextView.animate()
                                         .translationY(0f)
                                         .alpha(1f)
                                         .setInterpolator(new DecelerateInterpolator(1.8f))
-                                        .setDuration(260)
+                                        .setDuration(140)
                                         .start();
                             }
                         }
