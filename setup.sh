@@ -382,6 +382,7 @@ if [ "$DO_DEVICE" -eq 1 ]; then
     fi
     if [ -f "$APK_PATH" ]; then
       adb -s "$SERIAL" install -r "$APK_PATH"
+      adb -s "$SERIAL" shell "pm grant com.lx04deck.app android.permission.READ_EXTERNAL_STORAGE" >/dev/null 2>&1 || true
       ok "已安装 APK: $APK_PATH"
       if [ "$WAS_HOME" -eq 1 ]; then
         adb -s "$SERIAL" shell "cmd package set-home-activity com.lx04deck.app/.MainActivity" >/dev/null 2>&1 || true

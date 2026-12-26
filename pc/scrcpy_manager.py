@@ -602,6 +602,10 @@ class ScrcpyManager:
         code, out, err = self._run_adb(["-s", target, "install", "-r", str(path)], timeout=60)
         ok = code == 0 and "success" in (out + err).lower()
         if ok:
+            self._run_adb(
+                ["-s", target, "shell", "pm", "grant", "com.lx04deck.app", "android.permission.READ_EXTERNAL_STORAGE"],
+                timeout=10,
+            )
             home_note = ""
             if was_home:
                 restored = False
