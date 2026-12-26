@@ -118,8 +118,10 @@ WATCHER_PID=$!
 ) &
 LOGCAT_PID=$!
 
+# Use single-shot `-l` in a wait loop instead of `-L`: Android 8.1's toybox nc `-L`
+# never reaps forked child handlers, leaking zombie `[sh]` processes on every request.
 while true; do
-  toybox nc -s 127.0.0.1 -p 18199 -L /system/bin/sh -c '
+  toybox nc -s 127.0.0.1 -p 18199 -l /system/bin/sh -c '
     IFS= read -r req || exit 0
     case "$req" in
       *"|"*) ;;
@@ -168,6 +170,7 @@ while true; do
   ' &
   NC_PID=$!
   wait "$NC_PID" 2>/dev/null
+  NC_RC=$?
   NC_PID=""
-  sleep 0.2
+  [ "$NC_RC" -ne 0 ] && sleep 0.2
 done

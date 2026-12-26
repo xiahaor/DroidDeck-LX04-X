@@ -67,7 +67,7 @@ final class MicoRemoteMediaClient {
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
     private static final long INCOMPLETE_RETRY_COOLDOWN_MS = 30L * 60L * 1000L;
-    private static final int CACHE_SCHEMA_VERSION = 6;
+    private static final int CACHE_SCHEMA_VERSION = 7;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
     private static final Pattern PART_NUM_PAT = Pattern.compile("(?:\\bpart|\\bpt|\\bvol|第)[\\s.\\-_]*([0-9]+|[ivx]+)(?![a-z0-9])");
 
@@ -344,8 +344,8 @@ final class MicoRemoteMediaClient {
                 lastAudioPosSyncElapsedMs = t1;
                 long halfRtt = Math.max(0L, Math.min(150L, (t1 - t0) / 2L));
                 if (playingNow) hwPosMs += halfRtt;
-                if (durationMs > 0L && hwPosMs > durationMs + 5000L) return;
-                if (durationMs > 0L && hwPosMs > durationMs) hwPosMs = durationMs;
+                if (durationMs > 45000L && hwPosMs > durationMs + 5000L) return;
+                if (durationMs > 45000L && hwPosMs > durationMs) hwPosMs = durationMs;
                 long est = getEstimatedPositionMs();
                 synchronized (MicoRemoteMediaClient.this) {
                     if (!trackKeyAtStart.equals(posTrackKey)) return;
@@ -622,7 +622,7 @@ final class MicoRemoteMediaClient {
         if (snapChanged) {
             notifyUi();
         }
-        if (!title.isEmpty()) {
+        if (!title.isEmpty() && (pbState == 3 || forcePosSync)) {
             maybeSyncAudioFlingerPosition(durMs, pbState == 3, forcePosSync);
         }
     }
@@ -719,6 +719,15 @@ final class MicoRemoteMediaClient {
             boolean candHas = hasVariantTag(candTitle, tag);
             if (candHas && !wantHas) score -= 150;
             else if (wantHas && !candHas) score -= 120;
+        }
+
+        // Avoid 30s preview/snippet entries masquerading as full tracks
+        long candDurSec = item.optLong("interval", 0L);
+        if (candDurSec > 0L && candDurSec <= 45L) {
+            score -= 120;
+        }
+        if (candAlbum == null || candAlbum.isEmpty()) {
+            score -= 15;
         }
 
         // Album match (strong signal since XiaoAi plays from the exact QQ Music album)
