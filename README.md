@@ -17,13 +17,13 @@
 
 ## 相对原版（DroidDeck-LX04）的主要增强
 
-- **Linux 完整移植 & 跨平台抽象层（`pc/platforms/`）**：支持 PipeWire/PulseAudio 音量、MPRIS 媒体与歌词、`uinput`/XTEST 快捷键、D-Bus `BecomeMonitor` 通知、GPU/系统监控、`.desktop` 启动与图标提取、单实例锁、`systemd --user` 与桌面自启。
-- **一键安装脚本（[`setup.sh`](setup.sh)）**：自动识别发行版（Arch/EndeavourOS、Ubuntu/Debian、Fedora）、会话（Wayland/X11）与桌面环境；交互确认后安装系统包、`pc/.venv`、GNOME 扩展、最小权限 `/dev/uinput` udev 规则、开机自启 / `systemd --user` 服务，并支持 `--with-device` 部署 APK 与守护脚本。
+- **Linux 完整移植 & 无头服务器原生支持（`pc/platforms/`）**：支持桌面环境（PipeWire/PulseAudio 音量、MPRIS 媒体与歌词、`uinput`/XTEST 快捷键、D-Bus `BecomeMonitor` 通知、GPU/系统监控、`.desktop` 启动与图标提取、单实例锁）以及**无图形界面（Headless）服务器模式**——自动降级不可用桌面能力，把 LX04 变成轻量级服务器监控副屏。
+- **一键安装脚本（[`setup.sh`](setup.sh)）**：自动识别发行版（Arch/EndeavourOS、Ubuntu/Debian、Fedora）、会话（Wayland/X11/Headless）与桌面环境；交互确认后安装系统包、`pc/.venv`、GNOME 扩展、最小权限 `/dev/uinput` udev 规则、开机自启 / `systemd --user` 服务，并支持 `--with-device` 部署 APK 与守护脚本。
 - **LX04 离线模式完善**：本地持久化 `kiosk_mode` / 天气 / AI 余额 / 音量；离线整分对齐时钟（含翻页时钟）；离线 25 分钟番茄钟；离线音量直接读 `AudioManager.STREAM_MUSIC`；离线静音适配 LX04 `[1..20]` 音量范围且兼容标准安卓设备。
 - **电脑 + 本机双源媒体控制**：直连 `MICO AudioPlayerService` 控制小爱本机音乐；仪表盘与 4 套全屏皮肤均提供大号「电脑 / 本机」切换按钮，支持边缘触发自动切换（双播时优先电脑）。
 - **后台常驻与上划手势拦截**：采用方案 A 后台保活（退出时真释放进程），搭配单实例 [`android/droiddeck_helper.sh`](android/droiddeck_helper.sh) 与事件驱动 `logcat` 监听（`~0%` CPU）拦截 `MicoLauncher` 底部上划，并支持以 root 代理启动米家等非导出系统应用。
 - **局域网免 Token 与连接重设计**：支持 `trust_lan`（家庭局域网免填 Token，可选关闭）、广播主机名、USB 有线直连自动建立 `adb reverse`（规避 ADB 37 双连接 bug）。
-- **安全加固 & 自动化测试**：修复 DNS Rebinding / 跨端口 CSRF / `Content-Type` 校验、ADB 参数注入与路径穿越、WebUI XSS 转义、root helper 参数校验（兼容 Android 8.1 `mksh`）、`ConfigStore` 原子写入（`0600`）与损坏备份；新增 `tests/test_smoke.py`（19 项单测）和 Ubuntu + Windows GitHub Actions CI。
+- **安全加固 & 自动化测试**：修复 DNS Rebinding / 跨端口 CSRF / `Content-Type` 校验、ADB 参数注入与路径穿越、WebUI XSS 转义、root helper 参数校验（兼容 Android 8.1 `mksh`）、`ConfigStore` 原子写入（`0600`）与损坏备份；修复 GTK/GLib 默认 `MainContext` 冲突导致的 200% CPU 与图标提取死锁；新增 `tests/test_smoke.py`（20 项单测）和 Ubuntu + Windows GitHub Actions CI。
 - **Windows 端兼容对齐**：补齐 `win32.py` 物理鼠标点击检测（修复自动切页与媒体全屏覆盖），修复 `build_pc.ps1` 打包 `droiddeck_helper.sh` 与延迟导入配置。
 
 ---
@@ -32,9 +32,10 @@
 
 | 环境 | 状态 | 说明 |
 |---|---|---|
-| **Linux · KDE Plasma Wayland** | ✅ 已实测 | 全功能（`Gio` + 独立 `GLib.MainContext` KWin 窗口桥、点击自动切页、MPRIS、通知、音量、托盘） |
+| **Linux · KDE Plasma Wayland** | ✅ 已实测 | 全功能（`Gio` + 独立 `GLib.MainContext` KWin 窗口桥、边缘触发自动切页、MPRIS、通知、音量、托盘 `0%` 空载 CPU） |
+| **Linux · Headless 无头服务器** | ✅ 已实测 | **Ubuntu 26.04.1 LTS / AMD Ryzen 5 PRO 4650U + Radeon Vega** 实测通过：`./setup.sh --install --yes --systemd` 一键装通（41s 零报错），CPU 压测与 `psutil` 完全一致（`35.3%` vs `35.3%`），AMD GPU 直读 `gpu_busy_percent`（空载核验通过，非零负载未测），LX04 直连与 Nginx 反代正常 |
 | **Android · LX04 (Android 8.1)** | ✅ 已实测 | 仪表盘、离线模式、米家/系统应用与上划回跳、双源媒体、USB 直连、单实例 helper（`28.9 MB` PSS） |
-| **Windows 10/11** | ⚠️ 代码就绪，未实机测 | `win32.py` 与 `linux` 接口已 100% 对齐，已补点击切页与打包修复 |
+| **Windows 10/11** | ⚠️ 代码就绪，未实机测 | `win32.py` 与 `linux` 接口已 100% 对齐，已补点击切页与打包修复（CI 已通过） |
 | **Linux · X11 / Sway / Hyprland / Niri** | ⚠️ 代码就绪，未实机测 | 后端已实现并通过语法检查 |
 | **Linux · GNOME Wayland** | ⚠️ 扩展骨架就绪，未实机测 | 见 `pc/platforms/linux/gnome_extension/README.md` |
 | **Android 14+** | ⚠️ 待补充 | `HomeGuardService` 尚未声明 `foregroundServiceType`（LX04 为 8.1 不受影响） |
@@ -66,6 +67,20 @@ cd pc && .venv/bin/python main.py
 
 > **GNOME Wayland**：安装脚本复制扩展后，注销重新登录并执行：
 > `gnome-extensions enable droiddeck-window-bridge@droiddeck.local`
+
+### 无头服务器部署（Headless 监控模式）
+
+在没有图形界面的 Ubuntu / Debian / Arch 服务器上，同样可以用一条命令部署并由 `systemd --user` 守护：
+
+```bash
+./setup.sh --install --yes --systemd
+systemctl --user start droiddeck
+journalctl --user -u droiddeck -f
+```
+
+- 检测到无 `DISPLAY` / `WAYLAND_DISPLAY` 时，会自动以 `session: "headless"` 启动并关闭托盘、窗口检测、快捷键与桌面通知，仅保留 **CPU / 内存 / 磁盘 / GPU / 网速监控、天气、番茄钟、AI 用量与 WebUI 管理**。
+- **AMD 核显/独显**：直接读取 `/sys/class/drm/card*/device/gpu_busy_percent`（已在 Ryzen 5 PRO 4650U + Vega 上核验空载与 4/12 核 CPU 压测）。
+- **反向代理提示**：若通过 Nginx 对内网反代（需支持 WebSocket 升级），请务必传 `proxy_set_header Host $http_host;` 以兼容服务端的 `Origin` 校验。
 
 ### Windows 10/11
 
