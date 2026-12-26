@@ -210,7 +210,11 @@ final class MicoRemoteMediaClient {
     private long playingSinceElapsedMs = 0L;
     private boolean posIsPlaying = false;
     private long lastAudioPosSyncElapsedMs = 0L;
+    private long lastPosPersistElapsedMs = 0L;
     private long lastBindAttemptMs = 0L;
+    private volatile long earlyHwPosMs = -1L;
+    private volatile long earlyHwPosAtMs = 0L;
+    private static final String POS_PREFS = "dd_mico_pos";
 
     private final ServiceConnection conn = new ServiceConnection() {
         @Override
@@ -302,11 +306,72 @@ final class MicoRemoteMediaClient {
         return pos;
     }
 
+    private synchronized void persistPositionLocked(boolean force) {
+        if (posTrackKey == null || posTrackKey.isEmpty()) return;
+        long nowEl = SystemClock.elapsedRealtime();
+        if (!force && lastPosPersistElapsedMs > 0L && nowEl - lastPosPersistElapsedMs < 3000L) return;
+        lastPosPersistElapsedMs = nowEl;
+        long pos = accumulatedPosMs;
+        if (posIsPlaying && playingSinceElapsedMs > 0L) {
+            pos += Math.max(0L, nowEl - playingSinceElapsedMs);
+        }
+        try {
+            appCtx.getSharedPreferences(POS_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("k", posTrackKey)
+                    .putLong("p", pos)
+                    .putLong("t", System.currentTimeMillis())
+                    .putBoolean("g", posIsPlaying)
+                    .apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private long restorePersistedPositionMs(String trackKey, boolean playingNow) {
+        try {
+            android.content.SharedPreferences sp = appCtx.getSharedPreferences(POS_PREFS, Context.MODE_PRIVATE);
+            String savedKey = sp.getString("k", "");
+            if (!trackKey.equals(savedKey)) return -1L;
+            long savedPos = sp.getLong("p", -1L);
+            long savedWall = sp.getLong("t", 0L);
+            boolean wasPlaying = sp.getBoolean("g", false);
+            long age = System.currentTimeMillis() - savedWall;
+            if (savedPos < 0L || age < 0L || age > 10L * 60L * 1000L) return -1L;
+            return savedPos + ((wasPlaying && playingNow) ? age : 0L);
+        } catch (Exception ignored) {
+            return -1L;
+        }
+    }
+
     private synchronized void updatePositionClock(String trackKey, boolean playingNow) {
         long now = SystemClock.elapsedRealtime();
         boolean trackChanged = !trackKey.equals(posTrackKey);
         if (trackChanged) {
+            boolean coldStart = posTrackKey.isEmpty();
             posTrackKey = trackKey;
+            long ePos = earlyHwPosMs;
+            long eAt = earlyHwPosAtMs;
+            if (coldStart && playingNow && ePos >= 0L && now - eAt >= 0L && now - eAt < 3000L) {
+                accumulatedPosMs = ePos + (now - eAt);
+                posIsPlaying = true;
+                playingSinceElapsedMs = now;
+                lastAudioPosSyncElapsedMs = now;
+                earlyHwPosMs = -1L;
+                persistPositionLocked(true);
+                Log.i(TAG, "adopted early audiopos=" + accumulatedPosMs + "ms");
+                return;
+            }
+            if (coldStart) {
+                long saved = restorePersistedPositionMs(trackKey, playingNow);
+                if (saved >= 0L) {
+                    accumulatedPosMs = saved;
+                    posIsPlaying = playingNow;
+                    playingSinceElapsedMs = playingNow ? now : 0L;
+                    lastAudioPosSyncElapsedMs = 0L;
+                    Log.i(TAG, "restored persisted pos=" + saved + "ms");
+                    return;
+                }
+            }
             accumulatedPosMs = 0L;
             posIsPlaying = playingNow;
             playingSinceElapsedMs = playingNow ? now : 0L;
@@ -317,12 +382,14 @@ final class MicoRemoteMediaClient {
             posIsPlaying = true;
             playingSinceElapsedMs = now;
             lastAudioPosSyncElapsedMs = 0L;
+            persistPositionLocked(true);
         } else if (!playingNow && posIsPlaying) {
             if (playingSinceElapsedMs > 0L) {
                 accumulatedPosMs += Math.max(0L, now - playingSinceElapsedMs);
             }
             posIsPlaying = false;
             playingSinceElapsedMs = 0L;
+            persistPositionLocked(true);
         }
     }
 
@@ -347,7 +414,7 @@ final class MicoRemoteMediaClient {
                     return;
                 }
                 lastAudioPosSyncElapsedMs = t1;
-                long halfRtt = Math.max(0L, Math.min(150L, (t1 - t0) / 2L));
+                long halfRtt = Math.max(0L, Math.min(800L, (t1 - t0) / 2L));
                 if (playingNow) hwPosMs += halfRtt;
                 if (durationMs > 45000L && hwPosMs > durationMs + 5000L) return;
                 if (durationMs > 45000L && hwPosMs > durationMs) hwPosMs = durationMs;
@@ -357,6 +424,7 @@ final class MicoRemoteMediaClient {
                     accumulatedPosMs = hwPosMs;
                     posIsPlaying = playingNow;
                     playingSinceElapsedMs = playingNow ? t1 : 0L;
+                    persistPositionLocked(false);
                 }
                 if (force || Math.abs(hwPosMs - est) >= 600L) {
                     Log.i(TAG, "audiopos synced hwPosMs=" + hwPosMs + " (was est=" + est + " rtt=" + (t1 - t0) + "ms)");
@@ -387,7 +455,7 @@ final class MicoRemoteMediaClient {
     private static long queryAudioFlingerPosMs() {
         Socket sock = null;
         try {
-            sock = connectHelperWithRetry(HELPER_PORT, 350, 900);
+            sock = connectHelperWithRetry(HELPER_PORT, 350, 2500);
                 OutputStream out = sock.getOutputStream();
                 out.write("__shell__|audiopos\n".getBytes(StandardCharsets.UTF_8));
                 out.flush();
@@ -424,12 +492,50 @@ final class MicoRemoteMediaClient {
         worker = new Handler(workerThread.getLooper());
         fetchPool = Executors.newFixedThreadPool(4);
         audioPosPool = Executors.newSingleThreadExecutor();
-        worker.post(this::purgeOutdatedCacheEntries);
+        // Run cache cleanup off worker thread, and pre-warm audiopos immediately in parallel
+        // with MicoRemoteService binding so cold-start lyrics don't sit at 00:00 for 2-3s.
+        fetchPool.execute(this::purgeOutdatedCacheEntries);
+        audioPosPool.execute(this::primeColdStartAudioPos);
         worker.post(pollTask);
+    }
+
+    private void primeColdStartAudioPos() {
+        try {
+            long t0 = SystemClock.elapsedRealtime();
+            long hwPosMs = queryAudioFlingerPosMs();
+            long t1 = SystemClock.elapsedRealtime();
+            if (hwPosMs < 0L || !started) return;
+            long halfRtt = Math.max(0L, Math.min(800L, (t1 - t0) / 2L));
+            hwPosMs += halfRtt;
+            synchronized (this) {
+                if (posTrackKey.isEmpty()) {
+                    earlyHwPosMs = hwPosMs;
+                    earlyHwPosAtMs = t1;
+                    Log.i(TAG, "primed early audiopos=" + hwPosMs + "ms rtt=" + (t1 - t0) + "ms");
+                } else {
+                    Snapshot s = latest;
+                    boolean playingNow = (s != null && s.playbackState == 3);
+                    if (s == null || s.durationMs <= 45000L || hwPosMs <= s.durationMs + 5000L) {
+                        accumulatedPosMs = (s != null && s.durationMs > 45000L && hwPosMs > s.durationMs)
+                                ? s.durationMs : hwPosMs;
+                        posIsPlaying = playingNow;
+                        playingSinceElapsedMs = playingNow ? t1 : 0L;
+                        lastAudioPosSyncElapsedMs = t1;
+                        persistPositionLocked(true);
+                        Log.i(TAG, "cold-start audiopos synced=" + accumulatedPosMs + "ms rtt=" + (t1 - t0) + "ms");
+                        notifyUi();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     void stop() {
         started = false;
+        synchronized (this) {
+            persistPositionLocked(true);
+        }
         lookupGen.incrementAndGet();
         remote = null;
         if (fetchPool != null) {
