@@ -3,11 +3,11 @@
 > **跨平台（Linux + Windows）的小米小爱触屏音箱 LX04 副屏控制台增强版** —— 在原版 [`DroidDeck-LX04`](https://github.com/EtherealX2/DroidDeck-LX04) 基础上完成 Linux 移植、离线模式、电脑/本机双源媒体控制、后台常驻与手势拦截、一键安装、安全加固及自动化测试。
 
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%2B%20Windows%20%2B%20LX04-0A84FF?style=flat-square)](#平台兼容矩阵)
-[![Android](https://img.shields.io/badge/Android-8.0%2B%20(~116KB%20Native%20APK)-34C759?style=flat-square)](#安装与使用)
+[![Android](https://img.shields.io/badge/Android-8.0%2B%20(~128KB%20Native%20APK)-34C759?style=flat-square)](#安装与使用)
 [![CI](https://img.shields.io/github/actions/workflow/status/xiahaor/DroidDeck-LX04-X/ci.yml?label=CI&style=flat-square)](https://github.com/xiahaor/DroidDeck-LX04-X/actions)
 [![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
-`DroidDeck-LX04-X` 面向 **小米小爱触屏音箱（LX04，4 英寸 `800×480` 横屏）**：PC 端提供 Python + aiohttp 服务与网页控制台（DroidDeck Studio），音箱端为 **约 116 KB 纯原生 Java APK**（零 WebView，内存优化后冷启动实测 `28.9 MB` PSS）。
+`DroidDeck-LX04-X` 面向 **小米小爱触屏音箱（LX04，4 英寸 `800×480` 横屏）**：PC 端提供 Python + aiohttp 服务与网页控制台（DroidDeck Studio），音箱端为 **约 128 KB 纯原生 Java APK**（零 WebView，内存优化后冷启动实测 `28.9 MB` PSS）。
 
 > [!IMPORTANT]
 > - **强制前提**：设备必须已刷入 **`userdebug` 固件**（`adbd` 具备 root 权限，即 `uid=0`）。`droiddeck_helper.sh` 依赖 root 权限完成未导出系统应用启动（如米家）、`MicoLauncher` 底部上划拦截、进程守护及离线熄屏/导航键；`./setup.sh --with-device` 会在部署前强制校验。
@@ -20,8 +20,8 @@
 - **Linux 完整移植 & 无头服务器原生支持（`pc/platforms/`）**：支持桌面环境（PipeWire/PulseAudio 音量、MPRIS 媒体与歌词、`uinput`/XTEST 快捷键、D-Bus `BecomeMonitor` 通知、GPU/系统监控、`.desktop` 启动与图标提取、单实例锁）以及**无图形界面（Headless）服务器模式**——自动降级不可用桌面能力，把 LX04 变成轻量级服务器监控副屏。
 - **一键安装脚本（[`setup.sh`](setup.sh)）**：自动识别发行版（Arch/EndeavourOS、Ubuntu/Debian、Fedora）、会话（Wayland/X11/Headless）与桌面环境；交互确认后安装系统包、`pc/.venv`、GNOME 扩展、最小权限 `/dev/uinput` udev 规则、开机自启 / `systemd --user` 服务，并支持 `--with-device` 部署 APK 与守护脚本。
 - **LX04 离线模式完善**：**无需连接电脑即可离线启动本地安卓应用（含米家等未导出系统界面，经本机 root helper 代理）**；内置极简本机 ADB 自举（`LocalAdbBootstrap`，通过 `127.0.0.1:5555`），**音箱离线重启后无需 PC 即可自行拉起 `droiddeck_helper.sh`**；持久化 `kiosk_mode` / 天气 / AI 余额 / 音量；离线整分对齐时钟（含翻页时钟）；离线 25 分钟番茄钟；离线音量直接读 `AudioManager.STREAM_MUSIC`；离线静音适配 LX04 `[1..20]` 音量范围且兼容标准安卓设备；离线熄屏与导航键。
-- **电脑 + 本机双源媒体控制**：只读接入 `MicoLauncher` 的 `IMicoRemoteService`（零额外权限、不抢占 SystemUI 回调），**小爱本机放歌实时显示歌名、歌手、时长、同步歌词与专辑封面**（优先匹配 QQ 音乐公开搜索与 LRC 歌词，iTunes 封面兜底）并自动取色；仪表盘与 4 套全屏皮肤均提供大号「电脑 / 本机」切换按钮，支持边缘触发自动切换（双播时优先电脑）。
-- **后台常驻与上划手势拦截**：采用方案 A 后台保活（退出时真释放进程），搭配单实例 [`android/droiddeck_helper.sh`](android/droiddeck_helper.sh) 与事件驱动 `logcat` 监听（`~0%` CPU）拦截 `MicoLauncher` 底部上划，并支持以 root 代理启动米家等非导出系统应用。
+- **电脑 + 本机双源媒体控制（小爱音乐全信息 + 同步歌词）**：只读接入 `MicoLauncher` 的 `IMicoRemoteService`（零额外权限、不抢占 SystemUI 回调），**小爱本机放歌实时显示歌名、歌手、时长、专辑封面与逐句同步歌词**（优先匹配 QQ 音乐公开搜索与 LRC 歌词，iTunes 封面兜底）并自动取色；经 `droiddeck_helper.sh` 读取 `AudioFlinger` 硬件采样帧计数（`audiopos`），**即使歌曲放到一半冷启动/重开 App 也能毫秒级精确对齐进度与歌词**；仪表盘与 4 套全屏皮肤均提供大号「电脑 / 本机」切换按钮，支持边缘触发自动切换（双播时优先电脑）。
+- **后台常驻与防抢焦点**：采用方案 A 后台保活（退出时真释放进程），搭配单实例 [`android/droiddeck_helper.sh`](android/droiddeck_helper.sh) 与事件驱动 `logcat` 监听（`~0%` CPU）拦截 `MicoLauncher` 底部上划及崩溃重启后弹出的 `LockScreenActivity`（仅亮屏且 `guard=1` 时拉回，带冷却防抖），并支持以 root 代理启动米家等非导出系统应用。
 - **局域网免 Token 与连接重设计**：支持 `trust_lan`（家庭局域网免填 Token，可选关闭）、广播主机名、USB 有线直连自动建立 `adb reverse`（规避 ADB 37 双连接 bug）。
 - **安全加固 & 自动化测试**：修复 DNS Rebinding / 跨端口 CSRF / `Content-Type` 校验、ADB 参数注入与路径穿越、WebUI XSS 转义、root helper 参数校验（兼容 Android 8.1 `mksh`）、`ConfigStore` 原子写入（`0600`）与损坏备份；修复 GTK/GLib 默认 `MainContext` 冲突导致的 200% CPU 与图标提取死锁；新增 `tests/test_smoke.py`（20 项单测）和 Ubuntu + Windows GitHub Actions CI。
 - **Windows 端兼容对齐**：补齐 `win32.py` 物理鼠标点击检测（修复自动切页与媒体全屏覆盖），修复 `build_pc.ps1` 打包 `droiddeck_helper.sh` 与延迟导入配置。
@@ -131,7 +131,7 @@ python -m venv .venv
   </tr>
   <tr>
     <td align="center" width="50%" colspan="2"><img src="docs/preview-music-cinema.png" alt="影院视频模式" /><br /><sub><b>影院视频模式</b> · 快退/快进/静音/全屏</sub></td>
-    <td align="center" width="50%"><img src="docs/preview-music-local.png" alt="本机播放模式" /><br /><sub><b>本机播放模式</b> · 直连小爱本机音频控制</sub></td>
+    <td align="center" width="50%"><img src="docs/preview-music-local.png" alt="本机播放模式" /><br /><sub><b>本机播放模式</b> · 小爱音乐封面、同步歌词与硬件帧对齐</sub></td>
   </tr>
 </table>
 
