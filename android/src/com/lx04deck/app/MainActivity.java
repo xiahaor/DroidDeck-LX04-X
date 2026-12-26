@@ -96,6 +96,8 @@ public class MainActivity extends Activity {
     private boolean kioskMode = false;
     /** True while the user is intentionally leaving via the 退出 button: suppress re-front. */
     private volatile boolean userExit = false;
+    /** True while an external app (e.g. Mi Home / Settings) was launched from DroidDeck. */
+    private volatile boolean launchedExternalApp = false;
     private final Runnable reFrontCheck = this::checkReFront;
     private final List<Integer> folderStack = new ArrayList<>();
     private int fullscreenStyle = 0; // 0=Vinyl, 1=Apple Music 4-Line Lyrics, 2=Poster Quote, 3=Cinema Video
@@ -544,7 +546,7 @@ public class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             if (userExit || isFinishing() || isDestroyed()) return;
-            userExit = false;
+            launchedExternalApp = false;
             try {
                 java.io.File guardFile = new java.io.File("/data/local/tmp/droiddeck_guard");
                 java.io.FileWriter fw = new java.io.FileWriter(guardFile, false);
@@ -561,7 +563,7 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) {
                 }
             }
-        } else if (isDefaultHomeApp() && !userExit) {
+        } else if (isDefaultHomeApp() && !userExit && !launchedExternalApp) {
             // Home-gesture/other-launcher took the foreground. As the default Home app,
             // reclaim the screen unless the user deliberately exited or launched a 3rd-party app.
             try {
@@ -593,14 +595,21 @@ public class MainActivity extends Activity {
     }
 
     private void checkReFront() {
-        if (userExit || isFinishing() || !kioskDefaultBehaviorEnabled()) return;
-        // Re-front ourselves: we are the default Home; MicoLauncher must not win the screen.
-        try {
-            Intent self = new Intent(this, MainActivity.class);
-            self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-            startActivity(self);
-        } catch (Exception ignored) {
-        }
+        if (userExit || launchedExternalApp || isFinishing() || !kioskDefaultBehaviorEnabled()) return;
+        // When droiddeck_helper.sh is running, let it handle Home/LockScreen reclamation using
+        // mResumedActivity so we never blindly yank the user out of Mi Home / Settings.
+        new Thread(() -> {
+            if (LocalAdbBootstrap.isHelperAlive()) return;
+            ui.post(() -> {
+                if (userExit || launchedExternalApp || isFinishing() || isDestroyed() || !kioskDefaultBehaviorEnabled()) return;
+                try {
+                    Intent self = new Intent(MainActivity.this, MainActivity.class);
+                    self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                    startActivity(self);
+                } catch (Exception ignored) {
+                }
+            });
+        }, "DDReFrontCheck").start();
     }
 
     /** Re-front is active whenever DroidDeck is the chosen Home app (independent of kiosk flag:
@@ -665,6 +674,7 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         if (intent != null) setIntent(intent);
+        launchedExternalApp = false;
         // Returning to the deck (Home / launcher icon while running): leave the
         // app drawer and fullscreen overlays so the dashboard is visible again.
         if (appDrawerMode || fullscreenMediaMode || flipClockMode) {
@@ -681,7 +691,7 @@ public class MainActivity extends Activity {
         if (activeInstance == this) activeInstance = null;
         // If we are the default Home and this wasn't a deliberate exit or replacement, immediately
         // re-launch: MicoLauncher's gesture handler finishes us to steal the screen.
-        if (!userExit && !replacedByNewInstance && isDefaultHomeApp()) {
+        if (!userExit && !launchedExternalApp && !replacedByNewInstance && isDefaultHomeApp()) {
             try {
                 Intent self = new Intent(this, MainActivity.class);
                 self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
@@ -5104,7 +5114,7 @@ public class MainActivity extends Activity {
         // pull us back over the app, and HomeGuardService pinned so guard=1 won't cold-restart us).
         // Pressing HOME returns to DroidDeck immediately and clears userExit in onWindowFocusChanged.
         if (activity != null && !activity.trim().isEmpty()) {
-            userExit = true;
+            launchedExternalApp = true;
             if (appDrawerMode) {
                 appDrawerMode = false;
                 renderCurrentView();
@@ -5120,11 +5130,11 @@ public class MainActivity extends Activity {
                 showFeedback("无法启动 · " + pkg);
                 return;
             }
-            userExit = true;
+            launchedExternalApp = true;
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(intent);
         } catch (Exception e) {
-            userExit = false;
+            launchedExternalApp = false;
             showFeedback("启动失败 · " + (e.getMessage() != null ? e.getMessage() : pkg));
         }
     }
@@ -5167,7 +5177,7 @@ public class MainActivity extends Activity {
         final String fAct = activity != null ? activity.trim() : "";
         if (!fPkg.matches("[a-zA-Z0-9._]+") || !fAct.matches("[a-zA-Z0-9._$]+")) {
             ui.post(() -> {
-                userExit = false;
+                launchedExternalApp = false;
                 showFeedback("应用参数无效");
             });
             return;
@@ -5204,7 +5214,7 @@ public class MainActivity extends Activity {
             if (onSent != null) ui.post(() -> { if (sent) onSent.run(); });
             if (!sent) {
                 ui.post(() -> {
-                    userExit = false;
+                    launchedExternalApp = false;
                     try {
                         java.io.FileWriter fw = new java.io.FileWriter("/data/local/tmp/droiddeck_guard", false);
                         fw.write("1");
