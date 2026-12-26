@@ -19,7 +19,7 @@
 
 - **Linux 完整移植 & 无头服务器原生支持（`pc/platforms/`）**：支持桌面环境（PipeWire/PulseAudio 音量、MPRIS 媒体与歌词、`uinput`/XTEST 快捷键、D-Bus `BecomeMonitor` 通知、GPU/系统监控、`.desktop` 启动与图标提取、单实例锁）以及**无图形界面（Headless）服务器模式**——自动降级不可用桌面能力，把 LX04 变成轻量级服务器监控副屏。
 - **一键安装脚本（[`setup.sh`](setup.sh)）**：自动识别发行版（Arch/EndeavourOS、Ubuntu/Debian、Fedora）、会话（Wayland/X11/Headless）与桌面环境；交互确认后安装系统包、`pc/.venv`、GNOME 扩展、最小权限 `/dev/uinput` udev 规则、开机自启 / `systemd --user` 服务，并支持 `--with-device` 部署 APK 与守护脚本。
-- **LX04 离线模式完善**：**无需连接电脑即可离线启动本地安卓应用（含米家等未导出系统界面，经本机 root helper 代理）**；持久化 `kiosk_mode` / 天气 / AI 余额 / 音量；离线整分对齐时钟（含翻页时钟）；离线 25 分钟番茄钟；离线音量直接读 `AudioManager.STREAM_MUSIC`；离线静音适配 LX04 `[1..20]` 音量范围且兼容标准安卓设备；离线熄屏与导航键。
+- **LX04 离线模式完善**：**无需连接电脑即可离线启动本地安卓应用（含米家等未导出系统界面，经本机 root helper 代理）**；内置极简本机 ADB 自举（`LocalAdbBootstrap`，通过 `127.0.0.1:5555`），**音箱离线重启后无需 PC 即可自行拉起 `droiddeck_helper.sh`**；持久化 `kiosk_mode` / 天气 / AI 余额 / 音量；离线整分对齐时钟（含翻页时钟）；离线 25 分钟番茄钟；离线音量直接读 `AudioManager.STREAM_MUSIC`；离线静音适配 LX04 `[1..20]` 音量范围且兼容标准安卓设备；离线熄屏与导航键。
 - **电脑 + 本机双源媒体控制**：直连 `MICO AudioPlayerService` 控制小爱本机音乐；仪表盘与 4 套全屏皮肤均提供大号「电脑 / 本机」切换按钮，支持边缘触发自动切换（双播时优先电脑）。
 - **后台常驻与上划手势拦截**：采用方案 A 后台保活（退出时真释放进程），搭配单实例 [`android/droiddeck_helper.sh`](android/droiddeck_helper.sh) 与事件驱动 `logcat` 监听（`~0%` CPU）拦截 `MicoLauncher` 底部上划，并支持以 root 代理启动米家等非导出系统应用。
 - **局域网免 Token 与连接重设计**：支持 `trust_lan`（家庭局域网免填 Token，可选关闭）、广播主机名、USB 有线直连自动建立 `adb reverse`（规避 ADB 37 双连接 bug）。

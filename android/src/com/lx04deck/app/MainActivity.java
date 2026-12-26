@@ -300,6 +300,7 @@ public class MainActivity extends Activity {
         // pages instead of a separate offline UI.
         restorePersistedConfig();
         ensureMicoMediaController();
+        LocalAdbBootstrap.ensureAsync(false);
         ui.postDelayed(localClockTick, Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L)));
 
         if (!currentHost.isEmpty()) {
@@ -4574,22 +4575,25 @@ public class MainActivity extends Activity {
     private void sendHelperShellAsync(String cmd, String failToast) {
         new Thread(() -> {
             boolean ok = false;
-            java.net.Socket sock = null;
-            try {
-                sock = new java.net.Socket();
-                sock.connect(new java.net.InetSocketAddress("127.0.0.1", 18199), 800);
-                sock.setSoTimeout(4000);
-                java.io.OutputStream out = sock.getOutputStream();
-                java.io.BufferedReader in = new java.io.BufferedReader(
-                        new java.io.InputStreamReader(sock.getInputStream()));
-                out.write(("__shell__|" + cmd + "\n").getBytes("UTF-8"));
-                out.flush();
-                String resp = in.readLine();
-                ok = "OK".equals(resp);
-            } catch (Exception ignored) {
-            } finally {
-                if (sock != null) {
-                    try { sock.close(); } catch (Exception ignored) {}
+            for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+                if (attempt > 0 && !LocalAdbBootstrap.ensureBlocking(true)) break;
+                java.net.Socket sock = null;
+                try {
+                    sock = new java.net.Socket();
+                    sock.connect(new java.net.InetSocketAddress("127.0.0.1", 18199), 800);
+                    sock.setSoTimeout(4000);
+                    java.io.OutputStream out = sock.getOutputStream();
+                    java.io.BufferedReader in = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(sock.getInputStream()));
+                    out.write(("__shell__|" + cmd + "\n").getBytes("UTF-8"));
+                    out.flush();
+                    String resp = in.readLine();
+                    ok = "OK".equals(resp);
+                } catch (Exception ignored) {
+                } finally {
+                    if (sock != null) {
+                        try { sock.close(); } catch (Exception ignored) {}
+                    }
                 }
             }
             if (!ok && failToast != null && !failToast.isEmpty()) {
@@ -4962,6 +4966,7 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             boolean ok = false;
+            boolean triedBootstrap = false;
             for (int attempt = 0; attempt < 3 && !ok; attempt++) {
                 java.net.Socket sock = null;
                 try {
@@ -4977,6 +4982,10 @@ public class MainActivity extends Activity {
                     String resp = in.readLine();
                     ok = "OK".equals(resp);
                 } catch (Exception ignored) {
+                    if (!triedBootstrap) {
+                        triedBootstrap = true;
+                        LocalAdbBootstrap.ensureBlocking(true);
+                    }
                 } finally {
                     if (sock != null) {
                         try { sock.close(); } catch (Exception ignored) {}

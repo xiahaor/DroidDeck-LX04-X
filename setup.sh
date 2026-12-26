@@ -391,6 +391,9 @@ if [ "$DO_DEVICE" -eq 1 ]; then
       warn "未找到 $APK_PATH（可先在 android/ 运行 ./build_apk.sh）"
     fi
     if [ -f "$HELPER_PATH" ]; then
+      # Persist TCP ADB port in /data/property (does not touch /system) so the app can
+      # self-bootstrap droiddeck_helper.sh via 127.0.0.1:5555 after an offline reboot.
+      adb -s "$SERIAL" shell "setprop persist.adb.tcp.port 5555" >/dev/null 2>&1 || true
       adb -s "$SERIAL" push "$HELPER_PATH" /data/local/tmp/droiddeck_helper.sh >/dev/null
       adb -s "$SERIAL" shell "chmod 755 /data/local/tmp/droiddeck_helper.sh"
       adb -s "$SERIAL" shell "echo 1 > /data/local/tmp/droiddeck_guard"
