@@ -67,7 +67,7 @@ final class MicoRemoteMediaClient {
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
     private static final long INCOMPLETE_RETRY_COOLDOWN_MS = 30L * 60L * 1000L;
-    private static final int CACHE_SCHEMA_VERSION = 4;
+    private static final int CACHE_SCHEMA_VERSION = 5;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
     private static final Pattern PART_NUM_PAT = Pattern.compile("(?:\\bpart|\\bpt|\\bvol|第)[\\s.\\-_]*([0-9]+|[ivx]+)(?![a-z0-9])");
 
@@ -587,7 +587,7 @@ final class MicoRemoteMediaClient {
                 }
                 if (needNetwork) {
                     long gen = lookupGen.incrementAndGet();
-                    startAsyncLookup(gen, lookupKey, title, artist,
+                    startAsyncLookup(gen, lookupKey, title, artist, album,
                             cachedLookupDurMs, cachedLookupLyrics, cachedLookupBitmap);
                 } else {
                     lookupGen.incrementAndGet();
@@ -672,7 +672,103 @@ final class MicoRemoteMediaClient {
         }
     }
 
-    private void startAsyncLookup(long gen, String lookupKey, String title, String artist,
+    private static boolean hasVariantTag(String s, String tagRegex) {
+        if (s == null || s.isEmpty()) return false;
+        return Pattern.compile(tagRegex, Pattern.CASE_INSENSITIVE).matcher(s).find();
+    }
+
+    private static int scoreQqCandidate(JSONObject item, String wantTitle, String wantArtist, String wantAlbum) {
+        String candTitle = item.optString("songname", "");
+        String candAlbum = item.optString("albumname", "");
+        String wantExact = wantTitle.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+        String candExact = candTitle.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+        String wantBase = normalizeTitleBase(wantTitle);
+        String candBase = normalizeTitleBase(candTitle);
+        String wantPart = extractPartToken(wantTitle);
+        String candPart = extractPartToken(candTitle);
+
+        int score = 0;
+        if (!wantExact.isEmpty() && candExact.equals(wantExact)) {
+            score += 140;
+        } else if (!wantBase.isEmpty() && candBase.equals(wantBase)) {
+            score += 90;
+        } else if (!wantBase.isEmpty() && (candBase.contains(wantBase) || wantBase.contains(candBase))) {
+            score += 30;
+        } else {
+            score -= 50;
+        }
+
+        // Part/sequel numbers must agree
+        if (!wantPart.isEmpty() || !candPart.isEmpty()) {
+            score += wantPart.equals(candPart) ? 60 : -180;
+        }
+
+        // Heavily penalize unrequested variants (Remix, Instrumental, Live, DJ, Cover, Acoustic)
+        String[] variantTags = {
+                "\\bremix\\b",
+                "\\binstrumental\\b|纯音乐|伴奏|karaoke|消音",
+                "\\blive\\b|现场",
+                "\\bdj\\b",
+                "\\bcover\\b|翻唱",
+                "\\bacoustic\\b",
+                "\\bdemo\\b",
+                "\\bspeed\\s*up\\b|\\bslowed\\b"
+        };
+        for (String tag : variantTags) {
+            boolean wantHas = hasVariantTag(wantTitle, tag);
+            boolean candHas = hasVariantTag(candTitle, tag);
+            if (candHas && !wantHas) score -= 150;
+            else if (wantHas && !candHas) score -= 120;
+        }
+
+        // Album match (strong signal since XiaoAi plays from the exact QQ Music album)
+        if (wantAlbum != null && !wantAlbum.isEmpty() && !candAlbum.isEmpty()) {
+            String waExact = wantAlbum.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+            String caExact = candAlbum.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+            String waBase = normalizeTitleBase(wantAlbum);
+            String caBase = normalizeTitleBase(candAlbum);
+            if (!waExact.isEmpty() && caExact.equals(waExact)) {
+                score += 80;
+            } else if (!waBase.isEmpty() && caBase.equals(waBase)) {
+                score += 45;
+            } else if (!waBase.isEmpty() && (caBase.contains(waBase) || waBase.contains(caBase))) {
+                score += 20;
+            }
+        }
+
+        // Singer match
+        if (wantArtist != null && !wantArtist.isEmpty()) {
+            JSONArray singers = item.optJSONArray("singer");
+            String waNorm = wantArtist.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+            if (singers != null && singers.length() > 0) {
+                StringBuilder allSingers = new StringBuilder();
+                boolean anyHit = false;
+                for (int i = 0; i < singers.length(); i++) {
+                    JSONObject sObj = singers.optJSONObject(i);
+                    if (sObj == null) continue;
+                    String sn = sObj.optString("name", "")
+                            .toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                    if (!sn.isEmpty()) {
+                        allSingers.append(sn);
+                        if (waNorm.contains(sn) || sn.contains(waNorm)) anyHit = true;
+                    }
+                }
+                if (allSingers.toString().equals(waNorm)) {
+                    score += 50;
+                } else if (anyHit) {
+                    score += 25;
+                    if (singers.length() > 1 && !wantArtist.contains(";") && !wantArtist.contains("/") && !wantArtist.contains(",")) {
+                        score -= 25;
+                    }
+                } else {
+                    score -= 40;
+                }
+            }
+        }
+        return score;
+    }
+
+    private void startAsyncLookup(long gen, String lookupKey, String title, String artist, String album,
                                   long existingDurMs, List<LyricLine> existingLyrics, Bitmap existingBmp) {
         ExecutorService pool = fetchPool;
         if (pool == null || pool.isShutdown()) return;
@@ -685,9 +781,9 @@ final class MicoRemoteMediaClient {
             String qqReferer = null;
             long qqDurMs = 0L;
 
-            // 1) Quick QQ Music search (gives album cover, songmid, and exact duration)
+            // 1) Quick QQ Music search (n=6, scored to avoid Remix/Live hijacking original tracks)
             try {
-                String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=3&format=json&w="
+                String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=6&format=json&w="
                         + URLEncoder.encode(query, "UTF-8");
                 String body = httpGetString(url, "https://y.qq.com/");
                 if (body != null && !body.isEmpty()) {
@@ -697,18 +793,20 @@ final class MicoRemoteMediaClient {
                     JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
                     if (list != null && list.length() > 0) {
                         JSONObject item = list.getJSONObject(0);
-                        String wantNorm = normalizeTitleBase(title);
+                        int bestScore = Integer.MIN_VALUE;
                         for (int i = 0; i < list.length(); i++) {
                             JSONObject c = list.getJSONObject(i);
-                            String cn = normalizeTitleBase(c.optString("songname", ""));
-                            if (!wantNorm.isEmpty() && cn.equals(wantNorm)) {
+                            int sc = scoreQqCandidate(c, title, artist, album) - i;
+                            if (sc > bestScore) {
+                                bestScore = sc;
                                 item = c;
-                                break;
                             }
                         }
                         qqAlbummid = item.optString("albummid", "").trim();
                         qqSongmid = item.optString("songmid", "").trim();
                         qqDurMs = item.optLong("interval", 0L) * 1000L;
+                        Log.i(TAG, "QQ picked name=" + item.optString("songname", "")
+                                + " mid=" + qqSongmid + " durMs=" + qqDurMs + " score=" + bestScore);
                         if (qqAlbummid.matches("[A-Za-z0-9]{1,32}")) {
                             qqCoverUrl = "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + qqAlbummid + ".jpg";
                             qqReferer = "https://y.qq.com/";
@@ -1158,8 +1256,9 @@ final class MicoRemoteMediaClient {
     private static String normalizeTitleBase(String s) {
         if (s == null) return "";
         String t = s.toLowerCase();
-        // Remove parenthetical edition tags such as "(Original Version)", "(feat. ...)", "(Remastered)"
-        t = t.replaceAll("[(\\[（【][^)\\]）】]*(version|ver\\.?|feat\\.?|ft\\.?|remaster|mix|edit|live|radio|mono|stereo|deluxe|bonus|explicit)[^)\\]）】]*[)\\]）】]", " ");
+        // Remove parenthetical edition tags such as "(Original Version)", "(feat. ...)", "(Explicit)"
+        // Intentionally keeps Remix / Live / Instrumental / Acoustic so variants never hijack originals.
+        t = t.replaceAll("[(\\[（【][^)\\]）】]*(original\\s*version|ver\\.?|feat\\.?|ft\\.?|remaster|mono|stereo|deluxe|bonus|explicit|anniversary)[^)\\]）】]*[)\\]）】]", " ");
         t = t.replaceAll("\\bpart\\b", "pt");
         return t.replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
     }
