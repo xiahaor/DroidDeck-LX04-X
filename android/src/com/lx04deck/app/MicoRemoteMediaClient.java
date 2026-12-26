@@ -772,15 +772,22 @@ final class MicoRemoteMediaClient {
             Log.w(TAG, "QQ lookup failed: " + e.getMessage());
         }
 
-        // 2) NetEase public lyric API for bilingual Chinese translations (and fallback lyrics)
+        // 2) NetEase public lyric API for exact-aligned bilingual (lrc + tlyric) pair (and fallback lyrics)
         if (transRaw.isEmpty() || lrcRaw.isEmpty()) {
             String[] nePair = fetchNeteaseLyricsRaw(title, artist);
-            if (lrcRaw.isEmpty() && !nePair[0].isEmpty()) {
+            if (!nePair[1].isEmpty() && !nePair[0].isEmpty()) {
+                // Keep NetEase lrc + tlyric together so original and translation share the exact same timestamps.
                 lrcRaw = nePair[0];
-            }
-            if (transRaw.isEmpty() && !nePair[1].isEmpty()) {
                 transRaw = nePair[1];
-                Log.i(TAG, "NetEase tlyric hit transLen=" + transRaw.length());
+                Log.i(TAG, "NetEase bilingual hit lrcLen=" + lrcRaw.length() + " transLen=" + transRaw.length());
+            } else {
+                if (lrcRaw.isEmpty() && !nePair[0].isEmpty()) {
+                    lrcRaw = nePair[0];
+                }
+                if (transRaw.isEmpty() && !nePair[1].isEmpty()) {
+                    transRaw = nePair[1];
+                    Log.i(TAG, "NetEase tlyric hit transLen=" + transRaw.length());
+                }
             }
         }
 
@@ -873,23 +880,27 @@ final class MicoRemoteMediaClient {
         if (orig == null || orig.isEmpty()) return Collections.emptyList();
         if (trans == null || trans.isEmpty()) return orig;
         List<LyricLine> merged = new ArrayList<>(orig.size());
-        int ti = 0;
+        int lastUsedTr = -1;
         for (LyricLine o : orig) {
-            while (ti + 1 < trans.size() && trans.get(ti).timeMs < o.timeMs - 550L) {
-                ti++;
-            }
-            String bestTrans = "";
-            long bestDiff = 551L;
-            for (int j = Math.max(0, ti - 1); j < Math.min(trans.size(), ti + 3); j++) {
+            int bestIdx = -1;
+            long bestDiff = 1801L;
+            for (int j = lastUsedTr + 1; j < trans.size(); j++) {
                 LyricLine tr = trans.get(j);
-                long diff = Math.abs(tr.timeMs - o.timeMs);
-                if (diff < bestDiff) {
+                long diff = tr.timeMs - o.timeMs;
+                if (diff > 1800L) break;
+                long absDiff = Math.abs(diff);
+                if (absDiff < bestDiff) {
                     String tt = tr.text != null ? tr.text.trim() : "";
                     if (!tt.isEmpty() && !"//".equals(tt)) {
-                        bestDiff = diff;
-                        bestTrans = tt;
+                        bestDiff = absDiff;
+                        bestIdx = j;
                     }
                 }
+            }
+            String bestTrans = "";
+            if (bestIdx >= 0) {
+                bestTrans = trans.get(bestIdx).text.trim();
+                lastUsedTr = bestIdx;
             }
             merged.add(new LyricLine(o.timeMs, o.text, bestTrans));
         }
