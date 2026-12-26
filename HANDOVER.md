@@ -219,8 +219,7 @@ helper 还提供两个能力：
 ## 9. 接下来可以做的事
 
 1. **跨环境实机验证** —— Windows（含 `build_pc.ps1` 打包）、GNOME Wayland、Sway / Hyprland / Niri
-2. **Android 14+ 兼容** —— 如需安装到新手机，给 `HomeGuardService` 补 `foregroundServiceType`
-3. **git 整理与提交** —— 当前改动按约定均未 commit/push，确认后可整理提交
+2. **Release 发布** —— 打包并上传预编译 `DroidDeck.apk` 到 GitHub Releases
 
 ---
 

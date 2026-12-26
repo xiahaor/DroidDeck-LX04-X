@@ -361,7 +361,6 @@ yes | ./cmdline-tools/bin/sdkmanager --sdk_root="$PWD/sdk" "platform-tools" "pla
 ## 尚未开始的项目
 
 1. **跨环境实机验证**：Windows 10/11、GNOME Wayland、Sway、Hyprland、Niri
-2. **Android 14+ 兼容**：`HomeGuardService` 补充 `foregroundServiceType`
 
 ## 环境速查
 

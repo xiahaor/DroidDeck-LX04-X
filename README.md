@@ -38,7 +38,6 @@
 | **Windows 10/11** | ⚠️ 代码就绪，未实机测 | `win32.py` 与 `linux` 接口已 100% 对齐，已补点击切页与打包修复（CI 已通过） |
 | **Linux · X11 / Sway / Hyprland / Niri** | ⚠️ 代码就绪，未实机测 | 后端已实现并通过语法检查 |
 | **Linux · GNOME Wayland** | ⚠️ 扩展骨架就绪，未实机测 | 见 `pc/platforms/linux/gnome_extension/README.md` |
-| **Android 14+** | ⚠️ 待补充 | `HomeGuardService` 尚未声明 `foregroundServiceType`（LX04 为 8.1 不受影响） |
 | **macOS** | ❌ 暂不支持 | `pc/platforms/__init__.py` 仅支持 `win32` 与 `linux` |
 
 ---
