@@ -343,6 +343,7 @@ public class MainActivity extends Activity {
     /** "auto" | "pc" | "local" — auto prefers PC when both play, local when only local plays, PC when online idle. */
     private String volumeSourceMode = "auto";
     private boolean lastVolBothPlaying = false;
+    private boolean lastVolAnyPlaying = false;
     private android.media.browse.MediaBrowser micoBrowser = null;
     private android.media.session.MediaController micoController = null;
     private boolean micoBrowserConnecting = false;
@@ -4145,14 +4146,19 @@ public class MainActivity extends Activity {
         lastPcPlayingState = pcPlayingNow;
         lastLocalPlayingState = localActiveNow;
         if (connected && ws != null) {
+            boolean anyPlayingNow = pcPlayingNow || localActiveNow;
             boolean bothPlayingNow = pcPlayingNow && localActiveNow;
-            if ((bothPlayingNow && !lastVolBothPlaying) || (!pcPlayingNow && !localActiveNow)
+            // Edge-triggered resets only: never clobber a manual override while state is steady.
+            if ((bothPlayingNow && !lastVolBothPlaying)
+                    || (!anyPlayingNow && lastVolAnyPlaying)
                     || ((pcPlayingNow != localActiveNow) && lastVolBothPlaying)) {
                 volumeSourceMode = "auto";
             }
             lastVolBothPlaying = bothPlayingNow;
+            lastVolAnyPlaying = anyPlayingNow;
         } else {
             lastVolBothPlaying = false;
+            lastVolAnyPlaying = false;
         }
         boolean useLocalVol = shouldUseLocalVolume(pcPlayingNow, localActiveNow);
         int shownVolume = useLocalVol
