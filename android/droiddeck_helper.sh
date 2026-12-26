@@ -138,7 +138,11 @@ LOGCAT_PID=$!
             *)
               NEEDLE=$(printf "%s" "$extra" | toybox base64 -d 2>/dev/null)
               if [ -n "$NEEDLE" ] && [ -d "$DIR" ]; then
-                for f in $(grep -lF -- "$NEEDLE" "$DIR"/*.1 2>/dev/null | head -n 8); do
+                RECENT=$(ls -t "$DIR"/*.1 2>/dev/null | head -n 15)
+                HITS=""
+                [ -n "$RECENT" ] && HITS=$(grep -lF -- "$NEEDLE" $RECENT 2>/dev/null | head -n 8)
+                [ -z "$HITS" ] && HITS=$(grep -lF -- "$NEEDLE" "$DIR"/*.1 2>/dev/null | head -n 8)
+                for f in $HITS; do
                   echo "__FILE__"
                   toybox base64 "$f" 2>/dev/null
                 done
@@ -187,7 +191,11 @@ while true; do
             *)
               NEEDLE=$(printf "%s" "$extra" | toybox base64 -d 2>/dev/null)
               if [ -n "$NEEDLE" ] && [ -d "$DIR" ]; then
-                for f in $(grep -lF -- "$NEEDLE" "$DIR"/*.1 2>/dev/null | head -n 8); do
+                RECENT=$(ls -t "$DIR"/*.1 2>/dev/null | head -n 15)
+                HITS=""
+                [ -n "$RECENT" ] && HITS=$(grep -lF -- "$NEEDLE" $RECENT 2>/dev/null | head -n 8)
+                [ -z "$HITS" ] && HITS=$(grep -lF -- "$NEEDLE" "$DIR"/*.1 2>/dev/null | head -n 8)
+                for f in $HITS; do
                   echo "__FILE__"
                   toybox base64 "$f" 2>/dev/null
                 done
