@@ -62,7 +62,7 @@ final class MicoRemoteMediaClient {
     private static final int MAX_COVER_PX = 256;
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
-    private static final int CACHE_SCHEMA_VERSION = 2;
+    private static final int CACHE_SCHEMA_VERSION = 3;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
     private static final Pattern PART_NUM_PAT = Pattern.compile("(?:\\bpart|\\bpt|\\bvol|第)[\\s.\\-_]*([0-9]+|[ivx]+)(?![a-z0-9])");
 
@@ -304,7 +304,7 @@ final class MicoRemoteMediaClient {
             return;
         }
         lastAudioPosSyncElapsedMs = t1;
-        long halfRtt = Math.max(0L, Math.min(250L, (t1 - t0) / 2L));
+        long halfRtt = Math.max(0L, Math.min(150L, (t1 - t0) / 2L));
         if (playingNow) hwPosMs += halfRtt;
         if (durationMs > 0L && hwPosMs > durationMs + 5000L) return;
         if (durationMs > 0L && hwPosMs > durationMs) hwPosMs = durationMs;
@@ -536,8 +536,8 @@ final class MicoRemoteMediaClient {
                                 cachedLookupCoverId = "mico_lookup:" + lookupKey;
                             }
                         }
-                        if (fetched != null || !res.lrcRaw.isEmpty() || res.durationMs > 0) {
-                            saveDiskCache(lookupKey, res.durationMs, res.lrcRaw, res.transRaw, fetched);
+                        if (fetched != null || !res.lyrics.isEmpty() || res.durationMs > 0) {
+                            saveDiskCache(lookupKey, res.durationMs, res.lyrics, fetched);
                         }
                     }
                 }
@@ -626,17 +626,12 @@ final class MicoRemoteMediaClient {
         final String referer;
         final long durationMs;
         final List<LyricLine> lyrics;
-        final String lrcRaw;
-        final String transRaw;
 
-        CoverLookupResult(String coverUrl, String referer, long durationMs,
-                          List<LyricLine> lyrics, String lrcRaw, String transRaw) {
+        CoverLookupResult(String coverUrl, String referer, long durationMs, List<LyricLine> lyrics) {
             this.coverUrl = coverUrl;
             this.referer = referer;
             this.durationMs = durationMs;
             this.lyrics = lyrics != null ? lyrics : Collections.emptyList();
-            this.lrcRaw = lrcRaw != null ? lrcRaw : "";
-            this.transRaw = transRaw != null ? transRaw : "";
         }
     }
 
@@ -689,10 +684,15 @@ final class MicoRemoteMediaClient {
                     return null;
                 }
                 durMs = obj.optLong("durMs", 0L);
-                String lrcRaw = obj.optString("lrc", "");
-                String transRaw = obj.optString("trans", "");
-                if (!lrcRaw.isEmpty()) {
-                    lyrics = mergeLyricsWithTrans(parseLrc(lrcRaw), parseLrc(transRaw));
+                JSONArray linesArr = obj.optJSONArray("lines");
+                if (linesArr != null && linesArr.length() > 0) {
+                    List<LyricLine> parsed = new ArrayList<>(linesArr.length());
+                    for (int i = 0; i < linesArr.length(); i++) {
+                        JSONArray row = linesArr.optJSONArray(i);
+                        if (row == null || row.length() < 2) continue;
+                        parsed.add(new LyricLine(row.optLong(0, 0L), row.optString(1, ""), row.optString(2, "")));
+                    }
+                    lyrics = parsed;
                 }
             }
             Bitmap bmp = null;
@@ -708,7 +708,7 @@ final class MicoRemoteMediaClient {
         }
     }
 
-    private void saveDiskCache(String lookupKey, long durMs, String lrcRaw, String transRaw, Bitmap bmp) {
+    private void saveDiskCache(String lookupKey, long durMs, List<LyricLine> lyrics, Bitmap bmp) {
         try {
             File dir = getCacheDir();
             String key = md5Hex(lookupKey);
@@ -716,8 +716,17 @@ final class MicoRemoteMediaClient {
             JSONObject obj = new JSONObject();
             obj.put("v", CACHE_SCHEMA_VERSION);
             obj.put("durMs", durMs);
-            obj.put("lrc", lrcRaw != null ? lrcRaw : "");
-            obj.put("trans", transRaw != null ? transRaw : "");
+            JSONArray linesArr = new JSONArray();
+            if (lyrics != null) {
+                for (LyricLine ln : lyrics) {
+                    JSONArray row = new JSONArray();
+                    row.put(ln.timeMs);
+                    row.put(ln.text != null ? ln.text : "");
+                    row.put(ln.trans != null ? ln.trans : "");
+                    linesArr.put(row);
+                }
+            }
+            obj.put("lines", linesArr);
             try (FileOutputStream fos = new FileOutputStream(metaFile)) {
                 fos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
             }
@@ -762,8 +771,8 @@ final class MicoRemoteMediaClient {
         String cover = "";
         String referer = null;
         long durMs = 0L;
-        String lrcRaw = "";
-        String transRaw = "";
+        String qqLrcRaw = "";
+        String qqTransRaw = "";
 
         // 1) QQ Music public search (exact match with XiaoAi's built-in QQ Music catalog)
         try {
@@ -786,33 +795,41 @@ final class MicoRemoteMediaClient {
                     }
                     if (songmid.matches("[A-Za-z0-9]{1,32}")) {
                         String[] qqPair = fetchQqLyricsRaw(songmid);
-                        lrcRaw = qqPair[0];
-                        transRaw = qqPair[1];
+                        qqLrcRaw = qqPair[0];
+                        qqTransRaw = qqPair[1];
                     }
                     Log.i(TAG, "QQ hit albummid=" + albummid + " songmid=" + songmid
-                            + " durMs=" + durMs + " lrcLen=" + lrcRaw.length() + " transLen=" + transRaw.length());
+                            + " durMs=" + durMs + " lrcLen=" + qqLrcRaw.length() + " transLen=" + qqTransRaw.length());
                 }
             }
         } catch (Exception e) {
             Log.w(TAG, "QQ lookup failed: " + e.getMessage());
         }
 
-        // 2) NetEase public lyric API for exact-aligned bilingual (lrc + tlyric) pair (and fallback lyrics)
-        if (transRaw.isEmpty() || lrcRaw.isEmpty()) {
+        List<LyricLine> merged = Collections.emptyList();
+        if (!qqLrcRaw.isEmpty() && !qqTransRaw.isEmpty()) {
+            merged = mergeLyricsWithTrans(parseLrc(qqLrcRaw), parseLrc(qqTransRaw));
+        } else {
+            // 2) NetEase public lyric API for bilingual translations (and fallback lyrics).
+            //    When QQ has its own LRC, keep QQ's timestamps as the master clock (matching XiaoAi's QQ audio)
+            //    and project NetEase's exact-paired translations onto QQ lines by text similarity + time window.
             String[] nePair = fetchNeteaseLyricsRaw(title, artist, durMs);
-            if (!nePair[1].isEmpty() && !nePair[0].isEmpty()) {
-                // Keep NetEase lrc + tlyric together so original and translation share the exact same timestamps.
-                lrcRaw = nePair[0];
-                transRaw = nePair[1];
-                Log.i(TAG, "NetEase bilingual hit lrcLen=" + lrcRaw.length() + " transLen=" + transRaw.length());
-            } else {
-                if (lrcRaw.isEmpty() && !nePair[0].isEmpty()) {
-                    lrcRaw = nePair[0];
+            List<LyricLine> neMerged = !nePair[0].isEmpty()
+                    ? mergeLyricsWithTrans(parseLrc(nePair[0]), parseLrc(nePair[1]), 500L)
+                    : Collections.emptyList();
+            if (!qqLrcRaw.isEmpty()) {
+                List<LyricLine> qqLines = parseLrc(qqLrcRaw);
+                if (!neMerged.isEmpty() && !nePair[1].isEmpty()) {
+                    merged = projectTransOntoMaster(qqLines, neMerged);
+                    int hits = 0;
+                    for (LyricLine ln : merged) if (!ln.trans.isEmpty()) hits++;
+                    Log.i(TAG, "QQ-clocked bilingual merge lines=" + merged.size() + " transHits=" + hits);
+                } else {
+                    merged = qqLines;
                 }
-                if (transRaw.isEmpty() && !nePair[1].isEmpty()) {
-                    transRaw = nePair[1];
-                    Log.i(TAG, "NetEase tlyric hit transLen=" + transRaw.length());
-                }
+            } else if (!neMerged.isEmpty()) {
+                merged = neMerged;
+                Log.i(TAG, "NetEase fallback lyrics lines=" + merged.size());
             }
         }
 
@@ -841,11 +858,8 @@ final class MicoRemoteMediaClient {
             }
         }
 
-        List<LyricLine> merged = !lrcRaw.isEmpty()
-                ? mergeLyricsWithTrans(parseLrc(lrcRaw), parseLrc(transRaw))
-                : Collections.emptyList();
         if (cover.isEmpty() && merged.isEmpty() && durMs <= 0L) return null;
-        return new CoverLookupResult(cover, referer, durMs, merged, lrcRaw, transRaw);
+        return new CoverLookupResult(cover, referer, durMs, merged);
     }
 
     private static String[] fetchQqLyricsRaw(String songmid) {
@@ -1003,18 +1017,79 @@ final class MicoRemoteMediaClient {
         }
     }
 
+    private static double lyricTextSimilarity(String a, String b) {
+        if (a == null || b == null) return 0.0;
+        String na = a.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+        String nb = b.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+        if (na.isEmpty() || nb.isEmpty()) return 0.0;
+        if (na.equals(nb)) return 1.0;
+        int minLen = Math.min(na.length(), nb.length());
+        int maxLen = Math.max(na.length(), nb.length());
+        if (na.contains(nb) || nb.contains(na)) {
+            return (double) minLen / (double) maxLen;
+        }
+        String[] wa = a.toLowerCase().split("[^a-z0-9]+");
+        String[] wb = b.toLowerCase().split("[^a-z0-9]+");
+        java.util.HashSet<String> sa = new java.util.HashSet<>();
+        java.util.HashSet<String> sb = new java.util.HashSet<>();
+        for (String w : wa) if (!w.isEmpty()) sa.add(w);
+        for (String w : wb) if (!w.isEmpty()) sb.add(w);
+        if (!sa.isEmpty() && !sb.isEmpty()) {
+            int inter = 0;
+            for (String w : sa) if (sb.contains(w)) inter++;
+            return (double) inter / (double) Math.max(sa.size(), sb.size());
+        }
+        return 0.0;
+    }
+
+    private static List<LyricLine> projectTransOntoMaster(List<LyricLine> master, List<LyricLine> sourceWithTrans) {
+        if (master == null || master.isEmpty()) return Collections.emptyList();
+        if (sourceWithTrans == null || sourceWithTrans.isEmpty()) return master;
+        List<LyricLine> out = new ArrayList<>(master.size());
+        int lastUsed = -1;
+        for (LyricLine o : master) {
+            int bestIdx = -1;
+            double bestScore = 0.0;
+            for (int j = lastUsed + 1; j < sourceWithTrans.size(); j++) {
+                LyricLine cand = sourceWithTrans.get(j);
+                long diff = cand.timeMs - o.timeMs;
+                if (diff > 4000L) break;
+                if (diff < -4000L) continue;
+                if (cand.trans == null || cand.trans.isEmpty()) continue;
+                double sim = lyricTextSimilarity(o.text, cand.text);
+                if (sim < 0.45) continue;
+                double score = sim * 100.0 - Math.abs(diff) / 1000.0 * 4.0;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestIdx = j;
+                }
+            }
+            String tr = "";
+            if (bestIdx >= 0) {
+                tr = sourceWithTrans.get(bestIdx).trans;
+                lastUsed = bestIdx;
+            }
+            out.add(new LyricLine(o.timeMs, o.text, tr));
+        }
+        return out;
+    }
+
     private static List<LyricLine> mergeLyricsWithTrans(List<LyricLine> orig, List<LyricLine> trans) {
+        return mergeLyricsWithTrans(orig, trans, 1800L);
+    }
+
+    private static List<LyricLine> mergeLyricsWithTrans(List<LyricLine> orig, List<LyricLine> trans, long toleranceMs) {
         if (orig == null || orig.isEmpty()) return Collections.emptyList();
         if (trans == null || trans.isEmpty()) return orig;
         List<LyricLine> merged = new ArrayList<>(orig.size());
         int lastUsedTr = -1;
         for (LyricLine o : orig) {
             int bestIdx = -1;
-            long bestDiff = 1801L;
+            long bestDiff = toleranceMs + 1L;
             for (int j = lastUsedTr + 1; j < trans.size(); j++) {
                 LyricLine tr = trans.get(j);
                 long diff = tr.timeMs - o.timeMs;
-                if (diff > 1800L) break;
+                if (diff > toleranceMs) break;
                 long absDiff = Math.abs(diff);
                 if (absDiff < bestDiff) {
                     String tt = tr.text != null ? tr.text.trim() : "";

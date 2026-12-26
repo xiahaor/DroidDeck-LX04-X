@@ -4374,8 +4374,8 @@ public class MainActivity extends Activity {
                                 ? Color.WHITE : Color.parseColor("#7DD3FC"));
                         if (lyricChanged && hasLyric) {
                             mb.lyricView.animate().cancel();
-                            mb.lyricView.setTranslationY(mb.style == 2 ? dp(7) : dp(10));
-                            mb.lyricView.setAlpha(0.45f);
+                            mb.lyricView.setTranslationY(mb.style == 2 ? dp(8) : dp(12));
+                            mb.lyricView.setAlpha(0.35f);
                             mb.lyricView.setScaleX(0.96f);
                             mb.lyricView.setScaleY(0.96f);
                             mb.lyricView.animate()
@@ -4383,29 +4383,29 @@ public class MainActivity extends Activity {
                                     .alpha(1f)
                                     .scaleX(1f)
                                     .scaleY(1f)
-                                    .setInterpolator(new DecelerateInterpolator(2.2f))
-                                    .setDuration(150)
+                                    .setInterpolator(new DecelerateInterpolator(2.0f))
+                                    .setDuration(200)
                                     .start();
                             if (mb.lyricPrevView != null) {
                                 mb.lyricPrevView.animate().cancel();
-                                mb.lyricPrevView.setTranslationY(dp(6));
+                                mb.lyricPrevView.setTranslationY(dp(7));
                                 mb.lyricPrevView.setAlpha(0.85f);
                                 mb.lyricPrevView.animate()
                                         .translationY(0f)
                                         .alpha(0.45f)
                                         .setInterpolator(new DecelerateInterpolator(1.8f))
-                                        .setDuration(140)
+                                        .setDuration(190)
                                         .start();
                             }
                             if (mb.lyricNextView != null) {
                                 mb.lyricNextView.animate().cancel();
-                                mb.lyricNextView.setTranslationY(dp(6));
-                                mb.lyricNextView.setAlpha(0.4f);
+                                mb.lyricNextView.setTranslationY(dp(7));
+                                mb.lyricNextView.setAlpha(0.35f);
                                 mb.lyricNextView.animate()
                                         .translationY(0f)
                                         .alpha(1f)
                                         .setInterpolator(new DecelerateInterpolator(1.8f))
-                                        .setDuration(140)
+                                        .setDuration(190)
                                         .start();
                             }
                         }
