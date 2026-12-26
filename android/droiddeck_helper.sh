@@ -24,6 +24,7 @@ echo $$ > "$PIDFILE"
 WATCHER_PID=""
 LOGCAT_PID=""
 NC_PID=""
+INFO_NC_PID=""
 cleanup() {
   [ -n "$WATCHER_PID" ] && kill "$WATCHER_PID" 2>/dev/null
   if [ -n "$LOGCAT_PID" ]; then
@@ -33,6 +34,10 @@ cleanup() {
   if [ -n "$NC_PID" ]; then
     pkill -P "$NC_PID" 2>/dev/null
     kill "$NC_PID" 2>/dev/null
+  fi
+  if [ -n "$INFO_NC_PID" ]; then
+    pkill -P "$INFO_NC_PID" 2>/dev/null
+    kill "$INFO_NC_PID" 2>/dev/null
   fi
   pkill -P $$ 2>/dev/null
   if [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ]; then
@@ -117,6 +122,35 @@ WATCHER_PID=$!
   done
 ) &
 LOGCAT_PID=$!
+
+# Dedicated fast listener on 127.0.0.1:18200 for read-only micoinfo lookups
+# so track switches never stall behind 500-800ms `dumpsys media.audio_flinger` on 18199.
+(
+  while true; do
+    toybox nc -s 127.0.0.1 -p 18200 -l /system/bin/sh -c '
+      IFS= read -r req || exit 0
+      case "$req" in
+        __shell__\|micoinfo\|*)
+          extra=$(printf "%s\n" "$req" | cut -d"|" -f3-)
+          DIR=/sdcard/Android/data/com.xiaomi.micolauncher/cache/audio_info_cache
+          case "$extra" in
+            ""|*[!A-Za-z0-9+/=]*) ;;
+            *)
+              NEEDLE=$(printf "%s" "$extra" | toybox base64 -d 2>/dev/null)
+              if [ -n "$NEEDLE" ] && [ -d "$DIR" ]; then
+                for f in $(grep -lF -- "$NEEDLE" "$DIR"/*.1 2>/dev/null | head -n 8); do
+                  echo "__FILE__"
+                  toybox base64 "$f" 2>/dev/null
+                done
+              fi ;;
+          esac
+          echo "__END__" ;;
+        *) echo "ERR not allowed" ;;
+      esac
+    ' >/dev/null 2>&1 || sleep 0.1
+  done
+) &
+INFO_NC_PID=$!
 
 # Use single-shot `-l` in a wait loop instead of `-L`: Android 8.1's toybox nc `-L`
 # never reaps forked child handlers, leaking zombie `[sh]` processes on every request.

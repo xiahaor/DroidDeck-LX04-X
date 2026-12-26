@@ -64,6 +64,7 @@ final class MicoRemoteMediaClient {
     private static final int TX_GET_PLAYBACK_STATE = 5;
     private static final String HELPER_HOST = "127.0.0.1";
     private static final int HELPER_PORT = 18199;
+    private static final int INFO_HELPER_PORT = 18200;
     private static final int MAX_COVER_PX = 256;
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
@@ -364,18 +365,17 @@ final class MicoRemoteMediaClient {
         });
     }
 
-    private static Socket connectHelperWithRetry(int connectTimeoutMs, int soTimeoutMs) throws Exception {
-        for (int attempt = 0; attempt < 3; attempt++) {
+    private static Socket connectHelperWithRetry(int port, int connectTimeoutMs, int soTimeoutMs) throws Exception {
+        for (int attempt = 0; attempt < 5; attempt++) {
             Socket sock = new Socket();
             try {
-                sock.connect(new InetSocketAddress(HELPER_HOST, HELPER_PORT), connectTimeoutMs);
+                sock.connect(new InetSocketAddress(HELPER_HOST, port), connectTimeoutMs);
                 sock.setSoTimeout(soTimeoutMs);
                 return sock;
             } catch (Exception e) {
                 try { sock.close(); } catch (Exception ignored) {}
-                if (attempt == 2) throw e;
-                // toybox nc -l has a brief ~5-30ms rebind window between sequential requests.
-                try { Thread.sleep(60L + attempt * 60L); } catch (InterruptedException ie) { throw e; }
+                if (attempt == 4) throw e;
+                try { Thread.sleep(40L + attempt * 40L); } catch (InterruptedException ie) { throw e; }
             }
         }
         throw new java.io.IOException("helper connect failed");
@@ -384,33 +384,33 @@ final class MicoRemoteMediaClient {
     private static long queryAudioFlingerPosMs() {
         Socket sock = null;
         try {
-            sock = connectHelperWithRetry(350, 900);
-            OutputStream out = sock.getOutputStream();
-            out.write("__shell__|audiopos\n".getBytes(StandardCharsets.UTF_8));
-            out.flush();
-            BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
-            String trackLine = null;
-            String line;
-            while ((line = br.readLine()) != null) {
-                if ("__END__".equals(line)) break;
-                if (trackLine == null && !line.trim().isEmpty()) trackLine = line.trim();
+            sock = connectHelperWithRetry(HELPER_PORT, 350, 900);
+                OutputStream out = sock.getOutputStream();
+                out.write("__shell__|audiopos\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+                String trackLine = null;
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if ("__END__".equals(line)) break;
+                    if (trackLine == null && !line.trim().isEmpty()) trackLine = line.trim();
+                }
+                if (trackLine == null) return -1L;
+                String[] cols = trackLine.split("\\s+");
+                int off = (cols.length > 0 && "T".equals(cols[0])) ? 1 : 0;
+                if (cols.length <= 13 + off) return -1L;
+                String active = cols[1 + off];
+                if (!"yes".equals(active) && !"no".equals(active)) return -1L;
+                if (!"3".equals(cols[9 + off])) return -1L;
+                long srate = Long.parseLong(cols[8 + off]);
+                long serverFrames = Long.parseLong(cols[13 + off], 16);
+                if (srate < 8000L || serverFrames < 0L) return -1L;
+                return (serverFrames * 1000L) / srate;
+            } catch (Exception ignored) {
+                return -1L;
+            } finally {
+                if (sock != null) try { sock.close(); } catch (Exception ignored) {}
             }
-            if (trackLine == null) return -1L;
-            String[] cols = trackLine.split("\\s+");
-            int off = (cols.length > 0 && "T".equals(cols[0])) ? 1 : 0;
-            if (cols.length <= 13 + off) return -1L;
-            String active = cols[1 + off];
-            if (!"yes".equals(active) && !"no".equals(active)) return -1L;
-            if (!"3".equals(cols[9 + off])) return -1L;
-            long srate = Long.parseLong(cols[8 + off]);
-            long serverFrames = Long.parseLong(cols[13 + off], 16);
-            if (srate < 8000L || serverFrames < 0L) return -1L;
-            return (serverFrames * 1000L) / srate;
-        } catch (Exception ignored) {
-            return -1L;
-        } finally {
-            if (sock != null) try { sock.close(); } catch (Exception ignored) {}
-        }
     }
 
     void start() {
@@ -916,70 +916,70 @@ final class MicoRemoteMediaClient {
         String b64Needle = Base64.encodeToString(needle.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
         Socket sock = null;
         try {
-            sock = connectHelperWithRetry(350, 1800);
-            OutputStream out = sock.getOutputStream();
-            out.write(("__shell__|micoinfo|" + b64Needle + "\n").getBytes(StandardCharsets.UTF_8));
-            out.flush();
-            BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
-            List<MicoAudioInfo> cands = new ArrayList<>();
-            StringBuilder curB64 = null;
-            String line;
-            while ((line = br.readLine()) != null) {
-                if ("__END__".equals(line)) break;
-                if ("__FILE__".equals(line)) {
-                    if (curB64 != null && curB64.length() > 0) {
-                        MicoAudioInfo parsed = parseMicoAudioInfo(Base64.decode(curB64.toString(), Base64.DEFAULT));
-                        if (parsed != null) cands.add(parsed);
+            sock = connectHelperWithRetry(INFO_HELPER_PORT, 350, 1800);
+                OutputStream out = sock.getOutputStream();
+                out.write(("__shell__|micoinfo|" + b64Needle + "\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+                List<MicoAudioInfo> cands = new ArrayList<>();
+                StringBuilder curB64 = null;
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if ("__END__".equals(line)) break;
+                    if ("__FILE__".equals(line)) {
+                        if (curB64 != null && curB64.length() > 0) {
+                            MicoAudioInfo parsed = parseMicoAudioInfo(Base64.decode(curB64.toString(), Base64.DEFAULT));
+                            if (parsed != null) cands.add(parsed);
+                        }
+                        curB64 = new StringBuilder();
+                    } else if (curB64 != null) {
+                        curB64.append(line.trim());
                     }
-                    curB64 = new StringBuilder();
-                } else if (curB64 != null) {
-                    curB64.append(line.trim());
                 }
-            }
-            if (curB64 != null && curB64.length() > 0) {
-                MicoAudioInfo parsed = parseMicoAudioInfo(Base64.decode(curB64.toString(), Base64.DEFAULT));
-                if (parsed != null) cands.add(parsed);
-            }
-            if (cands.isEmpty()) return null;
+                if (curB64 != null && curB64.length() > 0) {
+                    MicoAudioInfo parsed = parseMicoAudioInfo(Base64.decode(curB64.toString(), Base64.DEFAULT));
+                    if (parsed != null) cands.add(parsed);
+                }
+                if (cands.isEmpty()) return null;
 
-            String wantN = title.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
-            String wantA = artist != null ? artist.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "") : "";
-            String wantAl = album != null ? album.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "") : "";
-            MicoAudioInfo best = null;
-            int bestScore = Integer.MIN_VALUE;
-            for (MicoAudioInfo c : cands) {
-                String cn = c.name.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
-                String ca = c.artistName.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
-                String cal = c.albumName.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
-                int sc = 0;
-                if (!wantN.isEmpty() && cn.equals(wantN)) sc += 120;
-                else if (!wantN.isEmpty() && (cn.contains(wantN) || wantN.contains(cn))) sc += 50;
-                else sc -= 80;
-                if (!wantA.isEmpty() && !ca.isEmpty()) {
-                    if (ca.equals(wantA)) sc += 80;
-                    else if (wantA.contains(ca) || ca.contains(wantA)) sc += 45;
-                    else sc -= 40;
+                String wantN = title.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                String wantA = artist != null ? artist.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "") : "";
+                String wantAl = album != null ? album.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "") : "";
+                MicoAudioInfo best = null;
+                int bestScore = Integer.MIN_VALUE;
+                for (MicoAudioInfo c : cands) {
+                    String cn = c.name.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                    String ca = c.artistName.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                    String cal = c.albumName.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+                    int sc = 0;
+                    if (!wantN.isEmpty() && cn.equals(wantN)) sc += 120;
+                    else if (!wantN.isEmpty() && (cn.contains(wantN) || wantN.contains(cn))) sc += 50;
+                    else sc -= 80;
+                    if (!wantA.isEmpty() && !ca.isEmpty()) {
+                        if (ca.equals(wantA)) sc += 80;
+                        else if (wantA.contains(ca) || ca.contains(wantA)) sc += 45;
+                        else sc -= 40;
+                    }
+                    if (!wantAl.isEmpty() && !cal.isEmpty()) {
+                        if (cal.equals(wantAl)) sc += 60;
+                        else if (wantAl.contains(cal) || cal.contains(wantAl)) sc += 25;
+                    }
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        best = c;
+                    }
                 }
-                if (!wantAl.isEmpty() && !cal.isEmpty()) {
-                    if (cal.equals(wantAl)) sc += 60;
-                    else if (wantAl.contains(cal) || cal.contains(wantAl)) sc += 25;
+                if (best != null && bestScore >= 40) {
+                    Log.i(TAG, "micoinfo hit name=" + best.name + " cpName=" + best.cpName
+                            + " cpID=" + best.cpId + " durMs=" + best.durationMs
+                            + " hasCover=" + !best.cover.isEmpty() + " score=" + bestScore);
+                    return best;
                 }
-                if (sc > bestScore) {
-                    bestScore = sc;
-                    best = c;
-                }
+            } catch (Exception e) {
+                Log.w(TAG, "micoinfo query failed: " + e.getMessage());
+            } finally {
+                if (sock != null) try { sock.close(); } catch (Exception ignored) {}
             }
-            if (best != null && bestScore >= 40) {
-                Log.i(TAG, "micoinfo hit name=" + best.name + " cpName=" + best.cpName
-                        + " cpID=" + best.cpId + " durMs=" + best.durationMs
-                        + " hasCover=" + !best.cover.isEmpty() + " score=" + bestScore);
-                return best;
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "micoinfo query failed: " + e.getMessage());
-        } finally {
-            if (sock != null) try { sock.close(); } catch (Exception ignored) {}
-        }
         return null;
     }
 
