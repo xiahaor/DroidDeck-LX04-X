@@ -67,7 +67,7 @@ final class MicoRemoteMediaClient {
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
     private static final long INCOMPLETE_RETRY_COOLDOWN_MS = 30L * 60L * 1000L;
-    private static final int CACHE_SCHEMA_VERSION = 7;
+    private static final int CACHE_SCHEMA_VERSION = 9;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
     private static final Pattern PART_NUM_PAT = Pattern.compile("(?:\\bpart|\\bpt|\\bvol|第)[\\s.\\-_]*([0-9]+|[ivx]+)(?![a-z0-9])");
 
@@ -1281,11 +1281,23 @@ final class MicoRemoteMediaClient {
     private static String normalizeTitleBase(String s) {
         if (s == null) return "";
         String t = s.toLowerCase();
-        // Remove parenthetical edition tags such as "(Original Version)", "(feat. ...)", "(Explicit)"
-        // Intentionally keeps Remix / Live / Instrumental / Acoustic so variants never hijack originals.
-        t = t.replaceAll("[(\\[（【][^)\\]）】]*(original\\s*version|ver\\.?|feat\\.?|ft\\.?|remaster|mono|stereo|deluxe|bonus|explicit|anniversary)[^)\\]）】]*[)\\]）】]", " ");
+        // Remove parenthetical edition tags such as "(Original Version)", "(feat. ...)", "(Explicit)", "(Clean)"
+        // Intentionally keeps Remix / Live / Instrumental / Acoustic / 降调 so variants never hijack originals.
+        t = t.replaceAll("[(\\[（【][^)\\]）】]*(original\\s*version|album\\s*version|radio\\s*edit|ver\\.?|feat\\.?|ft\\.?|remaster|mono|stereo|deluxe|bonus|explicit|clean|anniversary|from\\s+the\\s+)[^)\\]）】]*[)\\]）】]", " ");
         t = t.replaceAll("\\bpart\\b", "pt");
         return t.replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
+    }
+
+    private static String cleanNeteaseQuery(String title, String artist) {
+        String cleanArtist = artist != null
+                ? artist.replaceAll("[;/、,]+", " ").replaceAll("\\s+", " ").trim()
+                : "";
+        String cleanTitle = title != null
+                ? title.replaceAll("(?i)[(\\[（【][^)\\]）】]*(original\\s*version|album\\s*version|radio\\s*edit|feat\\.?|ft\\.?|remaster|mono|stereo|deluxe|bonus|explicit|clean|anniversary|from\\s+the\\s+)[^)\\]）】]*[)\\]）】]", " ")
+                        .replaceAll("\\s+", " ").trim()
+                : "";
+        if (cleanTitle.isEmpty()) cleanTitle = title != null ? title : "";
+        return !cleanArtist.isEmpty() ? (cleanArtist + " " + cleanTitle) : cleanTitle;
     }
 
     private static String extractPartToken(String s) {
@@ -1304,7 +1316,7 @@ final class MicoRemoteMediaClient {
 
     private static String[] fetchNeteaseLyricsRaw(String title, String artist, long targetDurMs) {
         try {
-            String query = (artist != null && !artist.isEmpty()) ? (artist + " " + title) : title;
+            String query = cleanNeteaseQuery(title, artist);
             String surl = "https://music.163.com/api/search/get?type=1&limit=6&s="
                     + URLEncoder.encode(query, "UTF-8");
             String sbody = httpGetString(surl, "https://music.163.com/");
@@ -1385,6 +1397,12 @@ final class MicoRemoteMediaClient {
                     else if (diff <= 5000L) score += 35;
                     else if (diff <= 10000L) score += 10;
                     else if (diff > 15000L) score -= 60;
+                }
+
+                // Penalize karaoke / tribute / cover uploads
+                String rnLow = rawName.toLowerCase();
+                if (rnLow.contains("originally performed by") || rnLow.contains("tribute version") || rnLow.contains("karaoke")) {
+                    score -= 180;
                 }
 
                 // Tie-break slightly toward earlier search rank
