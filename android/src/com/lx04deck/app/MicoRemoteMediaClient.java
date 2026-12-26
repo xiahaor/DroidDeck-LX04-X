@@ -39,8 +39,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -1078,10 +1080,12 @@ final class MicoRemoteMediaClient {
             File[] files = MICO_AUDIO_INFO_DIR.listFiles();
             if (files == null || files.length == 0) return null;
             List<MicoAudioInfo> all = new ArrayList<>(files.length / 2);
+            Set<String> present = new HashSet<>(files.length);
             synchronized (micoFileCache) {
                 for (File f : files) {
                     String fn = f.getName();
                     if (!fn.endsWith(".1")) continue;
+                    present.add(fn);
                     long mt = f.lastModified();
                     CachedMicoEntry prev = micoFileCache.get(fn);
                     MicoAudioInfo info;
@@ -1093,6 +1097,7 @@ final class MicoRemoteMediaClient {
                     }
                     if (info != null) all.add(info);
                 }
+                micoFileCache.keySet().retainAll(present);
             }
             return all.isEmpty() ? null : all;
         } catch (Exception ignored) {
@@ -1895,7 +1900,10 @@ final class MicoRemoteMediaClient {
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inSampleSize = sample;
             Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
-            return bmp != null ? scaleDown(bmp, MAX_COVER_PX) : null;
+            if (bmp == null) return null;
+            Bitmap scaled = scaleDown(bmp, MAX_COVER_PX, true);
+            if (scaled != bmp && !bmp.isRecycled()) bmp.recycle();
+            return scaled;
         } catch (Exception e) {
             Log.w(TAG, "cover fetch failed: " + e.getMessage());
             return null;
@@ -1938,11 +1946,15 @@ final class MicoRemoteMediaClient {
     }
 
     private static Bitmap scaleDown(Bitmap src, int maxPx) {
+        return scaleDown(src, maxPx, false);
+    }
+
+    private static Bitmap scaleDown(Bitmap src, int maxPx, boolean allowReuse) {
         int w = src.getWidth();
         int h = src.getHeight();
         int m = Math.max(w, h);
         if (m <= maxPx) {
-            return src.copy(Bitmap.Config.ARGB_8888, false);
+            return allowReuse ? src : src.copy(Bitmap.Config.ARGB_8888, false);
         }
         float scale = (float) maxPx / m;
         return Bitmap.createScaledBitmap(src, Math.max(1, Math.round(w * scale)),

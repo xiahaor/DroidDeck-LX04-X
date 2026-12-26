@@ -1663,6 +1663,15 @@ public class BentoWidgets {
                     break;
             }
         }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            if (animator != null) {
+                animator.cancel();
+                animator = null;
+            }
+            super.onDetachedFromWindow();
+        }
     }
 
     /**
@@ -1762,6 +1771,15 @@ public class BentoWidgets {
                 }
                 x += cw;
             }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            if (anim != null) {
+                anim.cancel();
+                anim = null;
+            }
+            super.onDetachedFromWindow();
         }
     }
 
@@ -1983,6 +2001,20 @@ public class BentoWidgets {
                 }
             });
             sheenAnim.start();
+        }
+
+        public void cancelSheen() {
+            if (sheenAnim != null) {
+                sheenAnim.cancel();
+                sheenAnim = null;
+            }
+            sheenPos = -1f;
+        }
+
+        @Override
+        public boolean setVisible(boolean visible, boolean restart) {
+            if (!visible) cancelSheen();
+            return super.setVisible(visible, restart);
         }
 
         @Override

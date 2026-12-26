@@ -49,9 +49,11 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class MainActivity extends Activity {
 
@@ -718,6 +720,12 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(localClockTick);
         ui.removeCallbacks(localLyricTick);
         ui.removeCallbacks(localPomoTick);
+        if (notifMorphAnim != null) {
+            notifMorphAnim.cancel();
+            notifMorphAnim = null;
+        }
+        if (notifGlassBg != null) notifGlassBg.cancelSheen();
+        if (islandGlassBg != null) islandGlassBg.cancelSheen();
         if (volumeReceiver != null) {
             try {
                 unregisterReceiver(volumeReceiver);
@@ -1609,10 +1617,13 @@ public class MainActivity extends Activity {
 
     private void loadIconsFromJson(JSONObject iconsObj) {
         if (iconsObj == null) return;
+        Set<String> activeKeys = new HashSet<>();
         Iterator<String> it = iconsObj.keys();
         while (it.hasNext()) {
             String key = it.next();
-            if (key == null || key.isEmpty() || customIcons.containsKey(key)) continue;
+            if (key == null || key.isEmpty()) continue;
+            activeKeys.add(key);
+            if (customIcons.containsKey(key)) continue;
             String b64 = iconsObj.optString(key, "");
             if (b64.isEmpty()) continue;
             try {
@@ -1624,6 +1635,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
         }
+        customIcons.keySet().retainAll(activeKeys);
     }
 
     @Override
@@ -1639,6 +1651,9 @@ public class MainActivity extends Activity {
             }
             currentCoverBitmap = null;
             currentCoverId = "";
+            if (!appDrawerMode) {
+                localAppIcons.clear();
+            }
         }
     }
 
@@ -4367,7 +4382,9 @@ public class MainActivity extends Activity {
                         } else if (mb.isFullscreen && (mb.style == 1 || mb.style == 2)) {
                             newNextShown = ms.artist != null ? ms.artist : "";
                         } else if (mb.isFullscreen && mb.style == 0) {
-                            newNextShown = ms.isPlaying ? "沉浸聆听中" : "已暂停播放";
+                            newNextShown = !timeText.isEmpty()
+                                    ? (ms.isPlaying ? "沉浸聆听中" : "已暂停播放")
+                                    : "";
                         }
                         mb.lyricNextView.setText(newNextShown);
                     }
