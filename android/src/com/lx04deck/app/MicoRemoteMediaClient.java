@@ -201,7 +201,14 @@ final class MicoRemoteMediaClient {
         @Override
         public void onServiceDisconnected(ComponentName name) {
             remote = null;
-            Log.w(TAG, "MicoRemoteService disconnected, will rebind");
+            latest = null;
+            lastLogKey = "";
+            posTrackKey = "";
+            accumulatedPosMs = 0L;
+            playingSinceElapsedMs = 0L;
+            posIsPlaying = false;
+            Log.w(TAG, "MicoRemoteService disconnected, cleared stale snapshot and will rebind");
+            notifyUi();
             scheduleRebind();
         }
     };
@@ -393,7 +400,16 @@ final class MicoRemoteMediaClient {
         MediaMetadata md = queryMediaMetadata(b);
         if (md == null) {
             updatePositionClock(posTrackKey, pbState == 3);
-            if (latest != null && latest.playbackState != pbState) {
+            if (pbState == 0 || pbState == 1 || pbState == 7) {
+                if (latest != null) {
+                    latest = null;
+                    posTrackKey = "";
+                    accumulatedPosMs = 0L;
+                    playingSinceElapsedMs = 0L;
+                    posIsPlaying = false;
+                    notifyUi();
+                }
+            } else if (latest != null && latest.playbackState != pbState) {
                 latest = new Snapshot(latest.title, latest.artist, latest.album,
                         latest.durationMs, pbState, latest.coverId, latest.coverColor,
                         latest.coverBitmap, latest.lyrics);
