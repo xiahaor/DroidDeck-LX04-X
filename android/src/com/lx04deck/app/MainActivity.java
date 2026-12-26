@@ -204,6 +204,7 @@ public class MainActivity extends Activity {
     private static class VolBinding {
         BentoWidgets.VerticalSliderView slider;
         TextView numView;
+        TextView sourcePill;
     }
 
     private static class OverviewBinding {
@@ -336,6 +337,9 @@ public class MainActivity extends Activity {
     private boolean lastLocalPlayingState = false;
     /** "auto" | "pc" | "local" — always yields to the latest playback start/stop transition. */
     private String mediaSourceMode = "auto";
+    /** "auto" | "pc" | "local" — auto prefers PC when both play, local when only local plays, PC when online idle. */
+    private String volumeSourceMode = "auto";
+    private boolean lastVolBothPlaying = false;
     private android.media.browse.MediaBrowser micoBrowser = null;
     private android.media.session.MediaController micoController = null;
     private boolean micoBrowserConnecting = false;
@@ -3552,6 +3556,30 @@ public class MainActivity extends Activity {
         num.setBackground(cardBg(Color.parseColor("#14FFFFFF"), 99, true));
         num.setPadding(dp(8), dp(2), dp(8), dp(2));
 
+        final TextView sourcePill = new TextView(this);
+        sourcePill.setText("电脑");
+        sourcePill.setTextColor(Color.WHITE);
+        sourcePill.setTextSize(9.5f);
+        sourcePill.setTypeface(Typeface.DEFAULT_BOLD);
+        sourcePill.setGravity(Gravity.CENTER);
+        sourcePill.setSingleLine(true);
+        sourcePill.setBackground(cardBg(Color.parseColor("#2AFFFFFF"), 99, true));
+        sourcePill.setPadding(dp(7), dp(2), dp(7), dp(2));
+        attachSpringTap(sourcePill, () -> {
+            if (!connected || ws == null) {
+                showFeedback("离线模式 · 仅调节本机音量");
+                return;
+            }
+            if (shouldUseLocalVolume()) {
+                volumeSourceMode = "pc";
+                showFeedback("音量已切换为电脑");
+            } else {
+                volumeSourceMode = "local";
+                showFeedback("音量已切换为本机");
+            }
+            refreshLiveMetrics();
+        });
+
         int accent = safeColor(b.accent, "#38BDF8");
         BentoWidgets.VerticalSliderView slider = new BentoWidgets.VerticalSliderView(
                 this, accent, isHoriz, new BentoWidgets.VerticalSliderView.OnVolumeChange() {
@@ -3578,6 +3606,9 @@ public class MainActivity extends Activity {
             topRow.setGravity(Gravity.CENTER_VERTICAL);
             head.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             topRow.addView(head);
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            plp.rightMargin = dp(6);
+            topRow.addView(sourcePill, plp);
             topRow.addView(num);
             card.addView(topRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
@@ -3585,9 +3616,12 @@ public class MainActivity extends Activity {
             card.addView(slider, slp);
         } else {
             card.addView(head);
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            plp.topMargin = dp(3);
+            card.addView(sourcePill, plp);
             LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-            slp.topMargin = dp(3);
-            slp.bottomMargin = dp(3);
+            slp.topMargin = dp(4);
+            slp.bottomMargin = dp(4);
             card.addView(slider, slp);
             card.addView(num);
         }
@@ -3595,6 +3629,7 @@ public class MainActivity extends Activity {
         VolBinding bind = new VolBinding();
         bind.slider = slider;
         bind.numView = num;
+        bind.sourcePill = sourcePill;
         volBindings.add(bind);
         return card;
     }
@@ -3799,23 +3834,6 @@ public class MainActivity extends Activity {
         for (ClockBinding c : clockBindings) {
             c.timeView.setText(shownTime);
             c.dateView.setText(shownDate);
-        }
-        int shownVolume = latestMetrics.muted ? 0 : latestMetrics.volume;
-        if (!connected) {
-            android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
-            if (am != null) {
-                try {
-                    int max = Math.max(1, am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
-                    int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
-                    boolean sysMuted = am.isStreamMute(android.media.AudioManager.STREAM_MUSIC);
-                    shownVolume = sysMuted ? 0 : Math.round(cur * 100f / max);
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        for (VolBinding v : volBindings) {
-            v.slider.setValueFromServer(shownVolume);
-            v.numView.setText(shownVolume + "%");
         }
         for (OverviewBinding o : overviewBindings) {
             long cpu = Math.round(latestMetrics.cpuPercent);
@@ -4070,6 +4088,48 @@ public class MainActivity extends Activity {
         }
         lastPcPlayingState = pcPlayingNow;
         lastLocalPlayingState = localActiveNow;
+        if (connected && ws != null) {
+            boolean bothPlayingNow = pcPlayingNow && localActiveNow;
+            if ((bothPlayingNow && !lastVolBothPlaying) || (!pcPlayingNow && !localActiveNow)
+                    || ((pcPlayingNow != localActiveNow) && lastVolBothPlaying)) {
+                volumeSourceMode = "auto";
+            }
+            lastVolBothPlaying = bothPlayingNow;
+        } else {
+            lastVolBothPlaying = false;
+        }
+        boolean useLocalVol = shouldUseLocalVolume(pcPlayingNow, localActiveNow);
+        int shownVolume = useLocalVol
+                ? readLocalMusicVolumePercent()
+                : (latestMetrics.muted ? 0 : latestMetrics.volume);
+        String volPillText;
+        int volPillColor;
+        if (!connected || ws == null) {
+            volPillText = "本机";
+            volPillColor = Color.parseColor("#663B82F6");
+        } else if (useLocalVol && pcPlayingNow) {
+            volPillText = "本机 ⇄";
+            volPillColor = Color.parseColor("#883B82F6");
+        } else if (useLocalVol) {
+            volPillText = "本机";
+            volPillColor = Color.parseColor("#993B82F6");
+        } else if (localActiveNow) {
+            volPillText = "电脑 ⇄";
+            volPillColor = Color.parseColor("#5510B981");
+        } else {
+            volPillText = "电脑";
+            volPillColor = Color.parseColor("#2AFFFFFF");
+        }
+        String volPillTag = volPillText + "|" + volPillColor;
+        for (VolBinding v : volBindings) {
+            v.slider.setValueFromServer(shownVolume);
+            v.numView.setText(shownVolume + "%");
+            if (v.sourcePill != null && !volPillTag.equals(v.sourcePill.getTag())) {
+                v.sourcePill.setTag(volPillTag);
+                v.sourcePill.setText(volPillText);
+                v.sourcePill.setBackground(cardBg(volPillColor, 99, true));
+            }
+        }
         boolean useLocal = shouldUseLocalMedia(localActiveNow);
         Bitmap localCoverBmp = null;
         if (useLocal) {
@@ -4694,8 +4754,39 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean shouldUseLocalVolume() {
+        android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        boolean localActive = am != null && am.isMusicActive();
+        boolean pcPlaying = latestMetrics != null && latestMetrics.media != null && latestMetrics.media.isPlaying;
+        return shouldUseLocalVolume(pcPlaying, localActive);
+    }
+
+    private boolean shouldUseLocalVolume(boolean pcPlayingNow, boolean localActiveNow) {
+        if (!connected || ws == null) return true; // offline behavior unchanged
+        if ("local".equals(volumeSourceMode)) return true;
+        if ("pc".equals(volumeSourceMode)) return false;
+        // auto: PC priority when both play; local when only local plays; PC when online idle
+        if (pcPlayingNow) return false;
+        if (localActiveNow) return true;
+        return false;
+    }
+
+    private int readLocalMusicVolumePercent() {
+        android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        if (am != null) {
+            try {
+                int max = Math.max(1, am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
+                int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+                boolean sysMuted = am.isStreamMute(android.media.AudioManager.STREAM_MUSIC);
+                return sysMuted ? 0 : Math.round(cur * 100f / max);
+            } catch (Exception ignored) {
+            }
+        }
+        return latestMetrics != null ? latestMetrics.volume : 0;
+    }
+
     private void sendVolume(int value) {
-        if (!connected || ws == null) {
+        if (shouldUseLocalVolume()) {
             android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
             if (am != null) {
                 int max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
