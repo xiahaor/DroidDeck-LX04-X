@@ -349,7 +349,7 @@ class TestStaticAndScripts(unittest.TestCase):
         if not shutil.which("sh") or not shutil.which("cut"):
             self.skipTest("sh/cut not available")
         helper = (ROOT / "android" / "droiddeck_helper.sh").read_text(encoding="utf-8")
-        m = re.search(r"toybox nc -s 127\.0\.0\.1 -p 18199 -L /system/bin/sh -c '\n(.*?)\n  ' &", helper, re.S)
+        m = re.search(r"toybox nc -s 127\.0\.0\.1 -p 18199 -[lL] /system/bin/sh -c '\n(.*?)\n  ' &", helper, re.S)
         self.assertIsNotNone(m, "could not extract helper nc handler block")
         handler = m.group(1)
         cases = [
@@ -358,6 +358,7 @@ class TestStaticAndScripts(unittest.TestCase):
             ("com.foo|-n\n", "ERR bad act"),
             ("com.foo|.Bar|baz\n", "ERR bad format"),
             ("__shell__|id\n", "ERR not allowed"),
+            ("__shell__|micoinfo|bad;id\n", "__END__"),
         ]
         for payload, expected in cases:
             r = subprocess.run(["sh", "-c", handler], input=payload, capture_output=True, text=True)

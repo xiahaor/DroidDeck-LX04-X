@@ -1112,17 +1112,7 @@ final class MicoRemoteMediaClient {
                     ? pool.submit(() -> {
                         String[] pair = fetchQqLyricsMusicu(fMusicId, fSongmid);
                         if (pair[0].isEmpty()) {
-                            pair = !fMusicId.isEmpty()
-                                    ? fetchQqLyricsByMusicId(fMusicId)
-                                    : fetchQqLyricsRaw(fSongmid);
-                        }
-                        if (!pair[0].isEmpty()) {
-                            List<LyricLine> quickLines = !pair[1].isEmpty()
-                                    ? mergeLyricsWithTrans(parseLrc(pair[0]), parseLrc(pair[1]), 250L)
-                                    : parseLrc(pair[0]);
-                            if (!quickLines.isEmpty()) {
-                                postLookupPatch(gen, lookupKey, targetDurMs, null, quickLines);
-                            }
+                            pair = fetchQqLyricsFallback(fMusicId, fSongmid);
                         }
                         return pair;
                     }) : null;
@@ -1131,37 +1121,16 @@ final class MicoRemoteMediaClient {
             List<LyricLine> finalLyrics = existingLyrics != null ? existingLyrics : Collections.emptyList();
             try {
                 String[] qqPair = qqLrcFut != null ? qqLrcFut.get() : new String[]{"", ""};
-                if (needLyrics && started && gen == lookupGen.get()) {
-                    List<LyricLine> merged = Collections.emptyList();
-                    if (!qqPair[0].isEmpty() && !qqPair[1].isEmpty()) {
-                        // Official QQ musicu.fcg lyric + trans share identical timestamps (0ms drift).
-                        merged = mergeLyricsWithTrans(parseLrc(qqPair[0]), parseLrc(qqPair[1]), 250L);
+                if (needLyrics && started && gen == lookupGen.get() && !qqPair[0].isEmpty()) {
+                    // Official QQ musicu.fcg lyric + trans share identical timestamps (0ms drift).
+                    List<LyricLine> merged = !qqPair[1].isEmpty()
+                            ? mergeLyricsWithTrans(parseLrc(qqPair[0]), parseLrc(qqPair[1]), 250L)
+                            : parseLrc(qqPair[0]);
+                    if (!merged.isEmpty()) {
                         int hits = 0;
                         for (LyricLine ln : merged) if (!ln.trans.isEmpty()) hits++;
-                        Log.i(TAG, "QQ musicu bilingual hit lines=" + merged.size()
+                        Log.i(TAG, "QQ lyrics hit lines=" + merged.size()
                                 + " transHits=" + hits + " cost=" + (SystemClock.elapsedRealtime() - startMs) + "ms");
-                    } else if (qqPair[0].isEmpty() || qqPair[1].isEmpty()) {
-                        // Fallback to NetEase only when QQ lacks lyrics or official translation.
-                        String[] nePair = fetchNeteaseLyricsRaw(title, artist, targetDurMs);
-                        List<LyricLine> neMerged = !nePair[0].isEmpty()
-                                ? mergeLyricsWithTrans(parseLrc(nePair[0]), parseLrc(nePair[1]), 500L)
-                                : Collections.emptyList();
-                        if (!qqPair[0].isEmpty()) {
-                            List<LyricLine> qqLines = parseLrc(qqPair[0]);
-                            if (!neMerged.isEmpty() && !nePair[1].isEmpty()) {
-                                merged = projectTransOntoMaster(qqLines, neMerged);
-                                int hits = 0;
-                                for (LyricLine ln : merged) if (!ln.trans.isEmpty()) hits++;
-                                Log.i(TAG, "QQ+NetEase fallback merge lines=" + merged.size()
-                                        + " transHits=" + hits + " cost=" + (SystemClock.elapsedRealtime() - startMs) + "ms");
-                            } else {
-                                merged = qqLines;
-                            }
-                        } else if (!neMerged.isEmpty()) {
-                            merged = neMerged;
-                        }
-                    }
-                    if (!merged.isEmpty()) {
                         finalLyrics = merged;
                         postLookupPatch(gen, lookupKey, targetDurMs, null, finalLyrics);
                     }
@@ -1212,20 +1181,6 @@ final class MicoRemoteMediaClient {
                 notifyUi();
             }
         });
-    }
-
-    private static final class CoverLookupResult {
-        final String coverUrl;
-        final String referer;
-        final long durationMs;
-        final List<LyricLine> lyrics;
-
-        CoverLookupResult(String coverUrl, String referer, long durationMs, List<LyricLine> lyrics) {
-            this.coverUrl = coverUrl;
-            this.referer = referer;
-            this.durationMs = durationMs;
-            this.lyrics = lyrics != null ? lyrics : Collections.emptyList();
-        }
     }
 
     private static final class DiskCacheEntry {
@@ -1396,102 +1351,6 @@ final class MicoRemoteMediaClient {
         }
     }
 
-    private static CoverLookupResult lookupCoverAndDuration(String title, String artist) {
-        String query = (artist != null && !artist.isEmpty()) ? (artist + " " + title) : title;
-        String cover = "";
-        String referer = null;
-        long durMs = 0L;
-        String qqLrcRaw = "";
-        String qqTransRaw = "";
-
-        // 1) QQ Music public search (exact match with XiaoAi's built-in QQ Music catalog)
-        try {
-            String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=1&format=json&w="
-                    + URLEncoder.encode(query, "UTF-8");
-            String body = httpGetString(url, "https://y.qq.com/");
-            if (body != null && !body.isEmpty()) {
-                JSONObject root = new JSONObject(body);
-                JSONObject data = root.optJSONObject("data");
-                JSONObject songObj = data != null ? data.optJSONObject("song") : null;
-                JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
-                if (list != null && list.length() > 0) {
-                    JSONObject item = list.getJSONObject(0);
-                    String albummid = item.optString("albummid", "").trim();
-                    String songmid = item.optString("songmid", "").trim();
-                    durMs = item.optLong("interval", 0L) * 1000L;
-                    if (albummid.matches("[A-Za-z0-9]{1,32}")) {
-                        cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + albummid + ".jpg";
-                        referer = "https://y.qq.com/";
-                    }
-                    if (songmid.matches("[A-Za-z0-9]{1,32}")) {
-                        String[] qqPair = fetchQqLyricsRaw(songmid);
-                        qqLrcRaw = qqPair[0];
-                        qqTransRaw = qqPair[1];
-                    }
-                    Log.i(TAG, "QQ hit albummid=" + albummid + " songmid=" + songmid
-                            + " durMs=" + durMs + " lrcLen=" + qqLrcRaw.length() + " transLen=" + qqTransRaw.length());
-                }
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "QQ lookup failed: " + e.getMessage());
-        }
-
-        List<LyricLine> merged = Collections.emptyList();
-        if (!qqLrcRaw.isEmpty() && !qqTransRaw.isEmpty()) {
-            merged = mergeLyricsWithTrans(parseLrc(qqLrcRaw), parseLrc(qqTransRaw));
-        } else {
-            // 2) NetEase public lyric API for bilingual translations (and fallback lyrics).
-            //    When QQ has its own LRC, keep QQ's timestamps as the master clock (matching XiaoAi's QQ audio)
-            //    and project NetEase's exact-paired translations onto QQ lines by text similarity + time window.
-            String[] nePair = fetchNeteaseLyricsRaw(title, artist, durMs);
-            List<LyricLine> neMerged = !nePair[0].isEmpty()
-                    ? mergeLyricsWithTrans(parseLrc(nePair[0]), parseLrc(nePair[1]), 500L)
-                    : Collections.emptyList();
-            if (!qqLrcRaw.isEmpty()) {
-                List<LyricLine> qqLines = parseLrc(qqLrcRaw);
-                if (!neMerged.isEmpty() && !nePair[1].isEmpty()) {
-                    merged = projectTransOntoMaster(qqLines, neMerged);
-                    int hits = 0;
-                    for (LyricLine ln : merged) if (!ln.trans.isEmpty()) hits++;
-                    Log.i(TAG, "QQ-clocked bilingual merge lines=" + merged.size() + " transHits=" + hits);
-                } else {
-                    merged = qqLines;
-                }
-            } else if (!neMerged.isEmpty()) {
-                merged = neMerged;
-                Log.i(TAG, "NetEase fallback lyrics lines=" + merged.size());
-            }
-        }
-
-        // 3) Fallback: iTunes Search API for cover + duration if QQ missed
-        if (cover.isEmpty()) {
-            try {
-                String url = "https://itunes.apple.com/search?media=music&limit=1&term="
-                        + URLEncoder.encode(query, "UTF-8");
-                String body = httpGetString(url, null);
-                if (body != null && !body.isEmpty()) {
-                    JSONObject root = new JSONObject(body);
-                    JSONArray arr = root.optJSONArray("results");
-                    if (arr != null && arr.length() > 0) {
-                        JSONObject item = arr.getJSONObject(0);
-                        String art = item.optString("artworkUrl100", "").trim();
-                        if (durMs <= 0L) durMs = item.optLong("trackTimeMillis", 0L);
-                        if (!art.isEmpty()) {
-                            cover = art.replace("100x100bb", "300x300bb");
-                            referer = null;
-                            Log.i(TAG, "iTunes cover hit durMs=" + durMs);
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "iTunes cover lookup failed: " + e.getMessage());
-            }
-        }
-
-        if (cover.isEmpty() && merged.isEmpty() && durMs <= 0L) return null;
-        return new CoverLookupResult(cover, referer, durMs, merged);
-    }
-
     private static String[] fetchQqLyricsMusicu(String musicId, String songmid) {
         try {
             JSONObject param = new JSONObject();
@@ -1584,10 +1443,18 @@ final class MicoRemoteMediaClient {
         }
     }
 
-    private static String[] fetchQqLyricsByMusicId(String musicId) {
+    private static String[] fetchQqLyricsFallback(String musicId, String songmid) {
         try {
-            String url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?musicid="
-                    + URLEncoder.encode(musicId, "UTF-8") + "&format=json&nobase64=1";
+            String param;
+            if (musicId != null && musicId.matches("\\d{1,20}")) {
+                param = "musicid=" + URLEncoder.encode(musicId, "UTF-8");
+            } else if (songmid != null && songmid.matches("[A-Za-z0-9]{1,32}")) {
+                param = "songmid=" + URLEncoder.encode(songmid, "UTF-8");
+            } else {
+                return new String[]{"", ""};
+            }
+            String url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?"
+                    + param + "&format=json&nobase64=1";
             String body = httpGetString(url, "https://y.qq.com/");
             if (body == null || body.isEmpty()) return new String[]{"", ""};
             JSONObject obj = new JSONObject(body);
@@ -1598,26 +1465,7 @@ final class MicoRemoteMediaClient {
             }
             return new String[]{lrc, trans};
         } catch (Exception e) {
-            Log.w(TAG, "QQ musicid lyric fetch failed: " + e.getMessage());
-            return new String[]{"", ""};
-        }
-    }
-
-    private static String[] fetchQqLyricsRaw(String songmid) {
-        try {
-            String url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid="
-                    + URLEncoder.encode(songmid, "UTF-8") + "&format=json&nobase64=1";
-            String body = httpGetString(url, "https://y.qq.com/");
-            if (body == null || body.isEmpty()) return new String[]{"", ""};
-            JSONObject obj = new JSONObject(body);
-            String lrc = decodeHtmlEntities(obj.optString("lyric", ""));
-            String trans = decodeHtmlEntities(obj.optString("trans", ""));
-            if (lrc.contains("没有填词的纯音乐") || lrc.contains("纯音乐，请欣赏")) {
-                return new String[]{"", ""};
-            }
-            return new String[]{lrc, trans};
-        } catch (Exception e) {
-            Log.w(TAG, "QQ lyric fetch failed: " + e.getMessage());
+            Log.w(TAG, "QQ fallback lyric fetch failed: " + e.getMessage());
             return new String[]{"", ""};
         }
     }
@@ -1632,18 +1480,6 @@ final class MicoRemoteMediaClient {
         return t.replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
     }
 
-    private static String cleanNeteaseQuery(String title, String artist) {
-        String cleanArtist = artist != null
-                ? artist.replaceAll("[;/、,]+", " ").replaceAll("\\s+", " ").trim()
-                : "";
-        String cleanTitle = title != null
-                ? title.replaceAll("(?i)[(\\[（【][^)\\]）】]*(original\\s*version|album\\s*version|radio\\s*edit|feat\\.?|ft\\.?|remaster|mono|stereo|deluxe|bonus|explicit|clean|anniversary|from\\s+the\\s+)[^)\\]）】]*[)\\]）】]", " ")
-                        .replaceAll("\\s+", " ").trim()
-                : "";
-        if (cleanTitle.isEmpty()) cleanTitle = title != null ? title : "";
-        return !cleanArtist.isEmpty() ? (cleanArtist + " " + cleanTitle) : cleanTitle;
-    }
-
     private static String extractPartToken(String s) {
         if (s == null) return "";
         Matcher m = PART_NUM_PAT.matcher(s.toLowerCase());
@@ -1656,201 +1492,6 @@ final class MicoRemoteMediaClient {
         if ("v".equals(tok)) return "5";
         if ("vi".equals(tok)) return "6";
         return tok;
-    }
-
-    private static String[] fetchNeteaseLyricsRaw(String title, String artist, long targetDurMs) {
-        try {
-            String query = cleanNeteaseQuery(title, artist);
-            String surl = "https://music.163.com/api/search/get?type=1&limit=6&s="
-                    + URLEncoder.encode(query, "UTF-8");
-            String sbody = httpGetString(surl, "https://music.163.com/");
-            if (sbody == null || sbody.isEmpty()) return new String[]{"", ""};
-            JSONObject root = new JSONObject(sbody);
-            JSONObject res = root.optJSONObject("result");
-            JSONArray songs = res != null ? res.optJSONArray("songs") : null;
-            if (songs == null || songs.length() == 0) return new String[]{"", ""};
-
-            String wantTitleExact = title.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
-            String wantTitleBase = normalizeTitleBase(title);
-            String wantPart = extractPartToken(title);
-            String wantArtist = artist != null ? artist.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "") : "";
-
-            long pickedId = 0L;
-            String pickedName = "";
-            long pickedDur = 0L;
-            int bestScore = Integer.MIN_VALUE;
-
-            for (int i = 0; i < songs.length(); i++) {
-                JSONObject s = songs.getJSONObject(i);
-                long id = s.optLong("id", 0L);
-                if (id <= 0L) continue;
-                String rawName = s.optString("name", "");
-                String candExact = rawName.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
-                String candBase = normalizeTitleBase(rawName);
-                String candPart = extractPartToken(rawName);
-                long candDur = s.optLong("duration", 0L);
-
-                int score = 0;
-                // Title match (avoid short prefix like "luvsic" hijacking "luvsicpart2")
-                if (!wantTitleExact.isEmpty() && candExact.equals(wantTitleExact)) {
-                    score += 120;
-                } else if (!wantTitleBase.isEmpty() && candBase.equals(wantTitleBase)) {
-                    score += 100;
-                } else if (!wantTitleBase.isEmpty() && !candBase.isEmpty()) {
-                    int minLen = Math.min(wantTitleBase.length(), candBase.length());
-                    int maxLen = Math.max(wantTitleBase.length(), candBase.length());
-                    if ((candBase.contains(wantTitleBase) || wantTitleBase.contains(candBase)) && minLen * 10 >= maxLen * 6) {
-                        score += 55;
-                    } else if (candBase.contains(wantTitleBase) || wantTitleBase.contains(candBase)) {
-                        score += 15;
-                    } else {
-                        score -= 40;
-                    }
-                }
-
-                // Part/sequel number must agree so Part 1 never hijacks Part 2
-                if (!wantPart.isEmpty() || !candPart.isEmpty()) {
-                    if (wantPart.equals(candPart)) {
-                        score += 80;
-                    } else {
-                        score -= 200;
-                    }
-                }
-
-                // Artist match
-                if (!wantArtist.isEmpty()) {
-                    JSONArray arts = s.optJSONArray("artists");
-                    boolean artistHit = false;
-                    if (arts != null) {
-                        for (int j = 0; j < arts.length(); j++) {
-                            String an = arts.getJSONObject(j).optString("name", "")
-                                    .toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
-                            if (!an.isEmpty() && (an.equals(wantArtist) || an.contains(wantArtist) || wantArtist.contains(an))) {
-                                artistHit = true;
-                                break;
-                            }
-                        }
-                    }
-                    score += artistHit ? 40 : -30;
-                }
-
-                // Duration closeness
-                if (targetDurMs > 0L && candDur > 0L) {
-                    long diff = Math.abs(candDur - targetDurMs);
-                    if (diff <= 2000L) score += 60;
-                    else if (diff <= 5000L) score += 35;
-                    else if (diff <= 10000L) score += 10;
-                    else if (diff > 15000L) score -= 60;
-                }
-
-                // Penalize karaoke / tribute / cover uploads
-                String rnLow = rawName.toLowerCase();
-                if (rnLow.contains("originally performed by") || rnLow.contains("tribute version") || rnLow.contains("karaoke")) {
-                    score -= 180;
-                }
-
-                // Tie-break slightly toward earlier search rank
-                score -= i;
-                if (score > bestScore) {
-                    bestScore = score;
-                    pickedId = id;
-                    pickedName = rawName;
-                    pickedDur = candDur;
-                }
-            }
-
-            // Require confident match on NetEase too (avoid matching normal-speed original to 降调版)
-            if (pickedId <= 0L || bestScore < 40) {
-                Log.w(TAG, "NetEase no confident match for title=" + title + " bestScore=" + bestScore);
-                return new String[]{"", ""};
-            }
-            Log.i(TAG, "NetEase picked id=" + pickedId + " name=" + pickedName
-                    + " dur=" + pickedDur + " score=" + bestScore);
-            String lurl = "https://music.163.com/api/song/lyric?id=" + pickedId + "&lv=1&tv=1";
-            String lbody = httpGetString(lurl, "https://music.163.com/");
-            if (lbody == null || lbody.isEmpty()) return new String[]{"", ""};
-            JSONObject lroot = new JSONObject(lbody);
-            JSONObject lrcObj = lroot.optJSONObject("lrc");
-            JSONObject tlObj = lroot.optJSONObject("tlyric");
-            String lrc = lrcObj != null ? lrcObj.optString("lyric", "") : "";
-            String trans = tlObj != null ? tlObj.optString("lyric", "") : "";
-            return new String[]{lrc, trans};
-        } catch (Exception e) {
-            Log.w(TAG, "NetEase lyric fetch failed: " + e.getMessage());
-            return new String[]{"", ""};
-        }
-    }
-
-    private static double lyricTextSimilarity(String a, String b) {
-        if (a == null || b == null) return 0.0;
-        String na = a.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
-        String nb = b.toLowerCase().replaceAll("[^a-z0-9\\u4e00-\\u9fa5]", "");
-        if (na.isEmpty() || nb.isEmpty()) return 0.0;
-        if (na.equals(nb)) return 1.0;
-        int minLen = Math.min(na.length(), nb.length());
-        int maxLen = Math.max(na.length(), nb.length());
-        if (na.contains(nb) || nb.contains(na)) {
-            return (double) minLen / (double) maxLen;
-        }
-        String[] wa = a.toLowerCase().split("[^a-z0-9]+");
-        String[] wb = b.toLowerCase().split("[^a-z0-9]+");
-        java.util.HashSet<String> sa = new java.util.HashSet<>();
-        java.util.HashSet<String> sb = new java.util.HashSet<>();
-        for (String w : wa) if (!w.isEmpty()) sa.add(w);
-        for (String w : wb) if (!w.isEmpty()) sb.add(w);
-        if (!sa.isEmpty() && !sb.isEmpty()) {
-            int inter = 0;
-            for (String w : sa) if (sb.contains(w)) inter++;
-            return (double) inter / (double) Math.max(sa.size(), sb.size());
-        }
-        return 0.0;
-    }
-
-    private static List<LyricLine> projectTransOntoMaster(List<LyricLine> master, List<LyricLine> sourceWithTrans) {
-        if (master == null || master.isEmpty()) return Collections.emptyList();
-        if (sourceWithTrans == null || sourceWithTrans.isEmpty()) return master;
-        String[] assigned = new String[master.size()];
-        Arrays.fill(assigned, "");
-        int lastQ = 0;
-        for (LyricLine ne : sourceWithTrans) {
-            if (ne.trans == null || ne.trans.isEmpty()) continue;
-            int bestStart = -1;
-            int bestSpan = 0;
-            double bestScore = 0.0;
-            for (int i = lastQ; i < master.size(); i++) {
-                long d = master.get(i).timeMs - ne.timeMs;
-                if (d > 4500L) break;
-                if (d < -4500L) continue;
-                StringBuilder joined = new StringBuilder();
-                for (int span = 1; span <= 3; span++) {
-                    int j = i + span - 1;
-                    if (j >= master.size()) break;
-                    if (span > 1 && master.get(j).timeMs - master.get(i).timeMs > 6500L) break;
-                    if (joined.length() > 0) joined.append(' ');
-                    joined.append(master.get(j).text);
-                    double sim = lyricTextSimilarity(joined.toString(), ne.text);
-                    if (sim < 0.50) continue;
-                    double score = sim * 100.0 - Math.abs(d) / 1000.0 * 3.0 - (span - 1) * 1.5;
-                    if (bestStart < 0 || score > bestScore) {
-                        bestScore = score;
-                        bestStart = i;
-                        bestSpan = span;
-                    }
-                }
-            }
-            if (bestStart >= 0) {
-                for (int k = bestStart; k < bestStart + bestSpan; k++) {
-                    assigned[k] = ne.trans;
-                }
-                lastQ = bestStart + bestSpan;
-            }
-        }
-        List<LyricLine> out = new ArrayList<>(master.size());
-        for (int i = 0; i < master.size(); i++) {
-            LyricLine o = master.get(i);
-            out.add(new LyricLine(o.timeMs, o.text, assigned[i]));
-        }
-        return out;
     }
 
     private static List<LyricLine> mergeLyricsWithTrans(List<LyricLine> orig, List<LyricLine> trans) {
