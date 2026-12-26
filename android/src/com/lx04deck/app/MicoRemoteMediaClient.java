@@ -38,6 +38,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -174,6 +178,10 @@ final class MicoRemoteMediaClient {
     private final Listener listener;
     private HandlerThread workerThread;
     private Handler worker;
+    private ExecutorService fetchPool;
+    private ExecutorService audioPosPool;
+    private volatile boolean audioPosInFlight = false;
+    private final AtomicLong lookupGen = new AtomicLong(0L);
     private volatile boolean started = false;
     private volatile boolean bound = false;
     private volatile IBinder remote;
@@ -239,11 +247,33 @@ final class MicoRemoteMediaClient {
                 Log.w(TAG, "poll error: " + t.getMessage());
             }
             if (started && worker != null) {
-                long delay = (remote == null) ? 2500L : 1500L;
+                long delay = (remote == null) ? 2500L : 700L;
                 worker.postDelayed(this, delay);
             }
         }
     };
+
+    private final Runnable burstPollTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!started || remote == null) return;
+            try {
+                pollOnce();
+            } catch (Throwable t) {
+                Log.w(TAG, "burst poll error: " + t.getMessage());
+            }
+        }
+    };
+
+    /** Trigger a quick burst of polls right after user taps next/prev/play_pause. */
+    void nudgePollSoon() {
+        Handler w = worker;
+        if (!started || w == null) return;
+        w.removeCallbacks(burstPollTask);
+        w.postDelayed(burstPollTask, 120L);
+        w.postDelayed(burstPollTask, 350L);
+        w.postDelayed(burstPollTask, 650L);
+    }
 
     MicoRemoteMediaClient(Context ctx, Handler mainUi, Listener listener) {
         this.appCtx = ctx.getApplicationContext();
@@ -296,29 +326,41 @@ final class MicoRemoteMediaClient {
         if (!force && lastAudioPosSyncElapsedMs > 0L && now - lastAudioPosSyncElapsedMs < 3500L) {
             return;
         }
-        long t0 = now;
-        long hwPosMs = queryAudioFlingerPosMs();
-        long t1 = SystemClock.elapsedRealtime();
-        if (hwPosMs < 0L) {
-            // Retry soon if AudioTrack wasn't ready yet (e.g. right after track switch).
-            lastAudioPosSyncElapsedMs = t1 - 2500L;
-            return;
-        }
-        lastAudioPosSyncElapsedMs = t1;
-        long halfRtt = Math.max(0L, Math.min(150L, (t1 - t0) / 2L));
-        if (playingNow) hwPosMs += halfRtt;
-        if (durationMs > 0L && hwPosMs > durationMs + 5000L) return;
-        if (durationMs > 0L && hwPosMs > durationMs) hwPosMs = durationMs;
-        long est = getEstimatedPositionMs();
-        synchronized (this) {
-            accumulatedPosMs = hwPosMs;
-            posIsPlaying = playingNow;
-            playingSinceElapsedMs = playingNow ? t1 : 0L;
-        }
-        if (force || Math.abs(hwPosMs - est) >= 600L) {
-            Log.i(TAG, "audiopos synced hwPosMs=" + hwPosMs + " (was est=" + est + " rtt=" + (t1 - t0) + "ms)");
-            notifyUi();
-        }
+        if (audioPosInFlight) return;
+        ExecutorService exec = audioPosPool;
+        if (exec == null || exec.isShutdown()) return;
+        audioPosInFlight = true;
+        final String trackKeyAtStart = posTrackKey;
+        exec.execute(() -> {
+            try {
+                long t0 = SystemClock.elapsedRealtime();
+                long hwPosMs = queryAudioFlingerPosMs();
+                long t1 = SystemClock.elapsedRealtime();
+                if (!trackKeyAtStart.equals(posTrackKey)) return;
+                if (hwPosMs < 0L) {
+                    lastAudioPosSyncElapsedMs = t1 - 2500L;
+                    return;
+                }
+                lastAudioPosSyncElapsedMs = t1;
+                long halfRtt = Math.max(0L, Math.min(150L, (t1 - t0) / 2L));
+                if (playingNow) hwPosMs += halfRtt;
+                if (durationMs > 0L && hwPosMs > durationMs + 5000L) return;
+                if (durationMs > 0L && hwPosMs > durationMs) hwPosMs = durationMs;
+                long est = getEstimatedPositionMs();
+                synchronized (MicoRemoteMediaClient.this) {
+                    if (!trackKeyAtStart.equals(posTrackKey)) return;
+                    accumulatedPosMs = hwPosMs;
+                    posIsPlaying = playingNow;
+                    playingSinceElapsedMs = playingNow ? t1 : 0L;
+                }
+                if (force || Math.abs(hwPosMs - est) >= 600L) {
+                    Log.i(TAG, "audiopos synced hwPosMs=" + hwPosMs + " (was est=" + est + " rtt=" + (t1 - t0) + "ms)");
+                    notifyUi();
+                }
+            } finally {
+                audioPosInFlight = false;
+            }
+        });
     }
 
     private static long queryAudioFlingerPosMs() {
@@ -361,13 +403,24 @@ final class MicoRemoteMediaClient {
         workerThread = new HandlerThread("DDMicoRemoteMedia");
         workerThread.start();
         worker = new Handler(workerThread.getLooper());
+        fetchPool = Executors.newFixedThreadPool(4);
+        audioPosPool = Executors.newSingleThreadExecutor();
         worker.post(this::purgeOutdatedCacheEntries);
         worker.post(pollTask);
     }
 
     void stop() {
         started = false;
+        lookupGen.incrementAndGet();
         remote = null;
+        if (fetchPool != null) {
+            fetchPool.shutdownNow();
+            fetchPool = null;
+        }
+        if (audioPosPool != null) {
+            audioPosPool.shutdownNow();
+            audioPosPool = null;
+        }
         if (worker != null) {
             worker.removeCallbacksAndMessages(null);
             worker = null;
@@ -533,30 +586,11 @@ final class MicoRemoteMediaClient {
                             + (needNetwork ? " (retrying incomplete)" : ""));
                 }
                 if (needNetwork) {
-                    CoverLookupResult res = lookupCoverAndDuration(title, artist);
-                    long mergedDur = cachedLookupDurMs;
-                    List<LyricLine> mergedLyrics = cachedLookupLyrics;
-                    Bitmap mergedBmp = cachedLookupBitmap;
-                    if (res != null) {
-                        if (mergedDur <= 0L && res.durationMs > 0L) mergedDur = res.durationMs;
-                        if (mergedLyrics.isEmpty() && res.lyrics != null && !res.lyrics.isEmpty()) {
-                            mergedLyrics = res.lyrics;
-                        }
-                        if (mergedBmp == null && res.coverUrl != null && !res.coverUrl.isEmpty()) {
-                            Bitmap fetched = fetchCoverBitmap(res.coverUrl, res.referer);
-                            if (fetched != null) {
-                                mergedBmp = fetched;
-                                cachedLookupColor = extractAccentHex(fetched, "#1D4ED8");
-                                cachedLookupCoverId = "mico_lookup:" + lookupKey;
-                            }
-                        }
-                    }
-                    cachedLookupDurMs = mergedDur;
-                    cachedLookupLyrics = mergedLyrics;
-                    cachedLookupBitmap = mergedBmp;
-                    if (mergedBmp != null || !mergedLyrics.isEmpty() || mergedDur > 0L) {
-                        saveDiskCache(lookupKey, mergedDur, mergedLyrics, mergedBmp);
-                    }
+                    long gen = lookupGen.incrementAndGet();
+                    startAsyncLookup(gen, lookupKey, title, artist,
+                            cachedLookupDurMs, cachedLookupLyrics, cachedLookupBitmap);
+                } else {
+                    lookupGen.incrementAndGet();
                 }
             }
             if (durMs <= 0 && cachedLookupDurMs > 0) {
@@ -636,6 +670,195 @@ final class MicoRemoteMediaClient {
         if (mainUi != null && listener != null) {
             mainUi.post(listener::onLocalMediaUpdated);
         }
+    }
+
+    private void startAsyncLookup(long gen, String lookupKey, String title, String artist,
+                                  long existingDurMs, List<LyricLine> existingLyrics, Bitmap existingBmp) {
+        ExecutorService pool = fetchPool;
+        if (pool == null || pool.isShutdown()) return;
+        pool.execute(() -> {
+            long startMs = SystemClock.elapsedRealtime();
+            String query = (artist != null && !artist.isEmpty()) ? (artist + " " + title) : title;
+            String qqAlbummid = "";
+            String qqSongmid = "";
+            String qqCoverUrl = "";
+            String qqReferer = null;
+            long qqDurMs = 0L;
+
+            // 1) Quick QQ Music search (gives album cover, songmid, and exact duration)
+            try {
+                String url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=3&format=json&w="
+                        + URLEncoder.encode(query, "UTF-8");
+                String body = httpGetString(url, "https://y.qq.com/");
+                if (body != null && !body.isEmpty()) {
+                    JSONObject root = new JSONObject(body);
+                    JSONObject data = root.optJSONObject("data");
+                    JSONObject songObj = data != null ? data.optJSONObject("song") : null;
+                    JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
+                    if (list != null && list.length() > 0) {
+                        JSONObject item = list.getJSONObject(0);
+                        String wantNorm = normalizeTitleBase(title);
+                        for (int i = 0; i < list.length(); i++) {
+                            JSONObject c = list.getJSONObject(i);
+                            String cn = normalizeTitleBase(c.optString("songname", ""));
+                            if (!wantNorm.isEmpty() && cn.equals(wantNorm)) {
+                                item = c;
+                                break;
+                            }
+                        }
+                        qqAlbummid = item.optString("albummid", "").trim();
+                        qqSongmid = item.optString("songmid", "").trim();
+                        qqDurMs = item.optLong("interval", 0L) * 1000L;
+                        if (qqAlbummid.matches("[A-Za-z0-9]{1,32}")) {
+                            qqCoverUrl = "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + qqAlbummid + ".jpg";
+                            qqReferer = "https://y.qq.com/";
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "QQ search failed: " + e.getMessage());
+            }
+            if (!started || gen != lookupGen.get()) return;
+
+            final long targetDurMs = existingDurMs > 0L ? existingDurMs : qqDurMs;
+            final String fCoverUrl = qqCoverUrl;
+            final String fReferer = qqReferer;
+            final String fSongmid = qqSongmid;
+            final boolean needCover = (existingBmp == null);
+            final boolean needLyrics = (existingLyrics == null || existingLyrics.isEmpty());
+
+            // 2) Fire cover, QQ lyrics, and NetEase bilingual lookup IN PARALLEL
+            Future<Bitmap> coverFut = needCover ? pool.submit(() -> {
+                if (!fCoverUrl.isEmpty()) {
+                    Bitmap b = fetchCoverBitmap(fCoverUrl, fReferer);
+                    if (b != null) {
+                        postLookupPatch(gen, lookupKey, targetDurMs, b, null);
+                        return b;
+                    }
+                }
+                // Fallback: iTunes cover
+                try {
+                    String url = "https://itunes.apple.com/search?media=music&limit=1&term="
+                            + URLEncoder.encode(query, "UTF-8");
+                    String body = httpGetString(url, null);
+                    if (body != null && !body.isEmpty()) {
+                        JSONObject root = new JSONObject(body);
+                        JSONArray arr = root.optJSONArray("results");
+                        if (arr != null && arr.length() > 0) {
+                            String art = arr.getJSONObject(0).optString("artworkUrl100", "").trim();
+                            if (!art.isEmpty()) {
+                                Bitmap b = fetchCoverBitmap(art.replace("100x100bb", "300x300bb"), null);
+                                if (b != null) {
+                                    postLookupPatch(gen, lookupKey, targetDurMs, b, null);
+                                    return b;
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "iTunes fallback failed: " + e.getMessage());
+                }
+                return null;
+            }) : null;
+
+            Future<String[]> qqLrcFut = (needLyrics && !fSongmid.isEmpty() && fSongmid.matches("[A-Za-z0-9]{1,32}"))
+                    ? pool.submit(() -> {
+                        String[] pair = fetchQqLyricsRaw(fSongmid);
+                        // Show exact QQ-timed lyrics immediately before NetEase translation finishes!
+                        if (!pair[0].isEmpty()) {
+                            List<LyricLine> quickLines = !pair[1].isEmpty()
+                                    ? mergeLyricsWithTrans(parseLrc(pair[0]), parseLrc(pair[1]))
+                                    : parseLrc(pair[0]);
+                            if (!quickLines.isEmpty()) {
+                                postLookupPatch(gen, lookupKey, targetDurMs, null, quickLines);
+                            }
+                        }
+                        return pair;
+                    }) : null;
+
+            Future<String[]> neLrcFut = needLyrics
+                    ? pool.submit(() -> fetchNeteaseLyricsRaw(title, artist, targetDurMs))
+                    : null;
+
+            Bitmap finalBmp = existingBmp;
+            List<LyricLine> finalLyrics = existingLyrics != null ? existingLyrics : Collections.emptyList();
+            try {
+                String[] qqPair = qqLrcFut != null ? qqLrcFut.get() : new String[]{"", ""};
+                String[] nePair = neLrcFut != null ? neLrcFut.get() : new String[]{"", ""};
+                if (needLyrics && started && gen == lookupGen.get()) {
+                    List<LyricLine> merged = Collections.emptyList();
+                    if (!qqPair[0].isEmpty() && !qqPair[1].isEmpty()) {
+                        merged = mergeLyricsWithTrans(parseLrc(qqPair[0]), parseLrc(qqPair[1]));
+                    } else {
+                        List<LyricLine> neMerged = !nePair[0].isEmpty()
+                                ? mergeLyricsWithTrans(parseLrc(nePair[0]), parseLrc(nePair[1]), 500L)
+                                : Collections.emptyList();
+                        if (!qqPair[0].isEmpty()) {
+                            List<LyricLine> qqLines = parseLrc(qqPair[0]);
+                            if (!neMerged.isEmpty() && !nePair[1].isEmpty()) {
+                                merged = projectTransOntoMaster(qqLines, neMerged);
+                                int hits = 0;
+                                for (LyricLine ln : merged) if (!ln.trans.isEmpty()) hits++;
+                                Log.i(TAG, "QQ-clocked bilingual merge lines=" + merged.size()
+                                        + " transHits=" + hits + " cost=" + (SystemClock.elapsedRealtime() - startMs) + "ms");
+                            } else {
+                                merged = qqLines;
+                            }
+                        } else if (!neMerged.isEmpty()) {
+                            merged = neMerged;
+                        }
+                    }
+                    if (!merged.isEmpty()) {
+                        finalLyrics = merged;
+                        postLookupPatch(gen, lookupKey, targetDurMs, null, finalLyrics);
+                    }
+                }
+                if (coverFut != null) {
+                    Bitmap b = coverFut.get();
+                    if (b != null) finalBmp = b;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "parallel lookup failed: " + e.getMessage());
+            }
+
+            if (!started || gen != lookupGen.get()) return;
+            if (finalBmp != null || !finalLyrics.isEmpty() || targetDurMs > 0L) {
+                saveDiskCache(lookupKey, targetDurMs, finalLyrics, finalBmp);
+            }
+            Log.i(TAG, "async lookup done durMs=" + targetDurMs
+                    + " hasCover=" + (finalBmp != null)
+                    + " lyricLines=" + finalLyrics.size()
+                    + " totalCost=" + (SystemClock.elapsedRealtime() - startMs) + "ms");
+        });
+    }
+
+    private void postLookupPatch(long gen, String lookupKey, long durMs, Bitmap bmp, List<LyricLine> lyrics) {
+        Handler w = worker;
+        if (!started || w == null || gen != lookupGen.get()) return;
+        w.post(() -> {
+            if (!started || gen != lookupGen.get() || !lookupKey.equals(cachedLookupKey)) return;
+            if (durMs > 0L && cachedLookupDurMs <= 0L) cachedLookupDurMs = durMs;
+            if (bmp != null && !bmp.isRecycled()) {
+                cachedLookupBitmap = bmp;
+                cachedLookupColor = extractAccentHex(bmp, "#1D4ED8");
+                cachedLookupCoverId = "mico_lookup:" + lookupKey;
+            }
+            if (lyrics != null && !lyrics.isEmpty()) {
+                cachedLookupLyrics = lyrics;
+            }
+            Snapshot cur = latest;
+            if (cur != null && (cur.title + "|" + cur.artist + "|" + cur.album).equals(lookupKey)) {
+                long showDur = cur.durationMs > 0L ? cur.durationMs : cachedLookupDurMs;
+                Bitmap showBmp = (cachedLookupBitmap != null && !cachedLookupBitmap.isRecycled())
+                        ? cachedLookupBitmap : cur.coverBitmap;
+                String showCoverId = !cachedLookupCoverId.isEmpty() ? cachedLookupCoverId : cur.coverId;
+                String showColor = !cachedLookupCoverId.isEmpty() ? cachedLookupColor : cur.coverColor;
+                List<LyricLine> showLyrics = !cachedLookupLyrics.isEmpty() ? cachedLookupLyrics : cur.lyrics;
+                latest = new Snapshot(cur.title, cur.artist, cur.album, showDur,
+                        cur.playbackState, showCoverId, showColor, showBmp, showLyrics);
+                notifyUi();
+            }
+        });
     }
 
     private static final class CoverLookupResult {

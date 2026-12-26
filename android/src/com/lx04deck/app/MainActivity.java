@@ -4452,6 +4452,7 @@ public class MainActivity extends Activity {
                             mb.coverView.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260).start();
                         }
                     } else {
+                        mb.lastCoverId = "";
                         mb.coverView.setBitmap(null);
                     }
                 }
@@ -4619,14 +4620,17 @@ public class MainActivity extends Activity {
                         localMediaActiveOnce = true;
                         refreshLocalMediaUi(!playing);
                         ui.postDelayed(() -> refreshLocalMediaUi(null), 500);
+                        if (micoRemoteMedia != null) micoRemoteMedia.nudgePollSoon();
                         showFeedback(label);
                         return;
                     case "next":
                         tc.skipToNext();
+                        if (micoRemoteMedia != null) micoRemoteMedia.nudgePollSoon();
                         showFeedback(label);
                         return;
                     case "prev":
                         tc.skipToPrevious();
+                        if (micoRemoteMedia != null) micoRemoteMedia.nudgePollSoon();
                         showFeedback(label);
                         return;
                     case "seek_fwd":
@@ -4659,6 +4663,7 @@ public class MainActivity extends Activity {
                     new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_UP, keyCode, 0));
             startService(up);
             android.util.Log.i("DroidDeckMedia", "sent ACTION_MEDIA_BUTTON to AudioPlayerService cmd=" + cmd);
+            if (micoRemoteMedia != null) micoRemoteMedia.nudgePollSoon();
             showFeedback(label);
         } catch (Exception e) {
             android.util.Log.w("DroidDeckMedia", "AudioPlayerService fallback failed: " + e);
