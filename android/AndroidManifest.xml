@@ -24,7 +24,7 @@
             android:launchMode="singleInstance"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|keyboardHidden"
-            android:theme="@style/DroidDeckTheme"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
             android:stateNotNeeded="true"
             android:clearTaskOnLaunch="false">
             <intent-filter android:priority="1">
