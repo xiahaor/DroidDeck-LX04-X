@@ -8,6 +8,7 @@
 STATE=/data/local/tmp/droiddeck_guard
 ALLOWED=/data/local/tmp/droiddeck_allowed
 PIDFILE=/data/local/tmp/droiddeck_helper.pid
+RECLAIM_TS=/data/local/tmp/droiddeck_last_reclaim
 
 # Single-instance guard: avoid stacking duplicate watcher loops
 if [ -f "$PIDFILE" ]; then
@@ -43,6 +44,23 @@ trap cleanup EXIT INT TERM
 echo 1 > $STATE   # 1 = guard enabled; the app writes 0 before a deliberate exit
 touch $ALLOWED && chmod 666 $STATE $ALLOWED   # app uid 需要写这两个文件
 
+# Shared reclaim helper keeps system transition animations untouched while avoiding
+# duplicate `am start` races between WATCHER_PID and LOGCAT_PID.
+reclaim_home() {
+  FORCE_R="$1"
+  NOW_R=$(date +%s 2>/dev/null || echo 0)
+  if [ "$FORCE_R" != "force" ]; then
+    LAST_R=$(cat "$RECLAIM_TS" 2>/dev/null)
+    case "$LAST_R" in ''|*[!0-9]*) LAST_R=0 ;; esac
+    DIFF_R=$((NOW_R - LAST_R))
+    if [ "$LAST_R" -gt 0 ] && [ "$DIFF_R" -ge 0 ] && [ "$DIFF_R" -lt 1 ]; then
+      return 0
+    fi
+  fi
+  echo "$NOW_R" > "$RECLAIM_TS" 2>/dev/null
+  am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.lx04deck.app/.MainActivity >/dev/null 2>&1
+}
+
 (
   # Option A keep-alive: guard=1 keeps DroidDeck alive when on Home/fallback,
   # but yields while the user is actively inside another app (e.g. Mi Home MiotMainActivity,
@@ -55,7 +73,7 @@ touch $ALLOWED && chmod 666 $STATE $ALLOWED   # app uid 需要写这两个文件
         RESUMED=$(dumpsys activity activities 2>/dev/null | grep -m1 "mResumedActivity")
         case "$RESUMED" in
           ""|*"com.xiaomi.micolauncher/.Launcher"*|*"com.xiaomi.micolauncher/com.xiaomi.micolauncher.Launcher"*|*"module.lockscreen.LockScreenActivity"*|*"com.xiaomi.mico.fallbackhome"*)
-            am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.lx04deck.app/.MainActivity >/dev/null 2>&1
+            reclaim_home
             sleep 0.6 ;;
           *)
             sleep 0.25 ;;
@@ -80,7 +98,7 @@ WATCHER_PID=$!
     case "$line" in
       *"START u0 {"*"cmp=com.xiaomi.micolauncher/.Launcher"*"from uid 10032"*)
         if [ "$(cat $STATE 2>/dev/null)" = "1" ]; then
-          am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.lx04deck.app/.MainActivity >/dev/null 2>&1
+          reclaim_home force
         fi ;;
       *"START u0 {"*"cmp=com.xiaomi.micolauncher/"*".module.lockscreen.LockScreenActivity"*"from uid 10032"*|*"START u0 {"*"cmp=com.xiaomi.micolauncher/"*".module.lockscreen.LockScreenActivity"*"from uid 0"*)
         if [ "$(cat $STATE 2>/dev/null)" = "1" ]; then
@@ -91,7 +109,7 @@ WATCHER_PID=$!
             case "$DP" in
               *"state=ON"*)
                 LAST_LOCK_RECLAIM=$NOW
-                am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.lx04deck.app/.MainActivity >/dev/null 2>&1 ;;
+                reclaim_home ;;
             esac
           fi
         fi ;;

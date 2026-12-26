@@ -33,7 +33,7 @@
 | 环境 | 状态 | 说明 |
 |---|---|---|
 | **Linux · KDE Plasma Wayland** | ✅ 已实测 | 全功能（`Gio` + 独立 `GLib.MainContext` KWin 窗口桥、边缘触发自动切页、MPRIS、通知、音量、托盘 `0%` 空载 CPU） |
-| **Linux · Headless 无头服务器** | ✅ 已实测 | **Ubuntu 26.04.1 LTS / AMD Ryzen 5 PRO 4650U + Radeon Vega** 实测通过：`./setup.sh --install --yes --systemd` 一键装通（41s 零报错），CPU 压测与 `psutil` 完全一致（`35.3%` vs `35.3%`），AMD GPU 直读 `gpu_busy_percent`（空载核验通过，非零负载未测），LX04 直连与 Nginx 反代正常 |
+| **Linux · Headless 无头服务器** | ✅ 已实测 | **Ubuntu 26.04.1 LTS / AMD Ryzen 5 PRO 4650U + Radeon Vega** 实测通过：`./setup.sh --install --yes --systemd` 一键装通（41s 零报错），CPU 压测与 `psutil` 完全一致（`35.3%` vs `35.3%`），AMD GPU 直读 `gpu_busy_percent`（空载 `0%` 与 VAAPI 4K 编码负载 `30%` vs `30%` 均核验一致），LX04 直连与 Nginx 反代正常 |
 | **Android · LX04 (Android 8.1)** | ✅ 已实测 | 仪表盘、离线模式、米家/系统应用与上划回跳、双源媒体、USB 直连、单实例 helper（`28.9 MB` PSS） |
 | **Windows 10/11** | ⚠️ 代码就绪，未实机测 | `win32.py` 与 `linux` 接口已 100% 对齐，已补点击切页与打包修复（CI 已通过） |
 | **Linux · X11 / Sway / Hyprland / Niri** | ⚠️ 代码就绪，未实机测 | 后端已实现并通过语法检查 |

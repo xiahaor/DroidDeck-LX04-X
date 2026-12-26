@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import shlex
@@ -502,22 +503,34 @@ class ScrcpyManager:
         return None
 
     def ensure_launch_helper(self, serial: str = "", known_ips: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Ensure the root launch-helper daemon runs on the device (userdebug firmware:
-        adbd is root, so the helper can `am start` non-exported system activities)."""
+        """Ensure the root launch-helper daemon runs on the device and matches the local script hash
+        (userdebug firmware: adbd is root, so the helper can `am start` non-exported system activities)."""
         target = self._first_online_serial(serial, known_ips)
         if not target:
             return {"ok": False, "message": "未检测到在线的安卓设备"}
-        code, out, _ = self._run_adb(["-s", target, "shell", "netstat -tln 2>/dev/null"], timeout=8)
-        if re.search(r":18199\b", out or ""):
-            return {"ok": True, "message": "helper 已在运行"}
         script = self._load_helper_script()
         if not script:
             return {"ok": False, "message": "未找到 android/droiddeck_helper.sh"}
-        # push + start
+        local_bytes = script.replace("\r\n", "\n").encode("utf-8")
+        local_md5 = hashlib.md5(local_bytes).hexdigest()
+        _, out, _ = self._run_adb(
+            ["-s", target, "shell",
+             "netstat -tln 2>/dev/null; echo __MD5__; md5sum /data/local/tmp/droiddeck_helper.sh 2>/dev/null || true"],
+            timeout=8,
+        )
+        parts = (out or "").split("__MD5__", 1)
+        netstat_out = parts[0] if parts else ""
+        md5_out = parts[1].strip() if len(parts) > 1 else ""
+        remote_md5 = md5_out.split()[0].lower() if md5_out else ""
+        is_running = bool(re.search(r":18199\b", netstat_out))
+        if is_running and remote_md5 == local_md5:
+            return {"ok": True, "updated": False, "message": "helper 已在运行（版本一致）"}
+        was_outdated = is_running and remote_md5 != local_md5
+        # push + clean restart
         tmp = ""
         try:
-            with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8") as tf:
-                tf.write(script)
+            with tempfile.NamedTemporaryFile("wb", suffix=".sh", delete=False) as tf:
+                tf.write(local_bytes)
                 tmp = tf.name
             c1, _, e1 = self._run_adb(["-s", target, "push", tmp, "/data/local/tmp/droiddeck_helper.sh"], timeout=15)
             if c1 != 0:
@@ -526,21 +539,26 @@ class ScrcpyManager:
             if c2 != 0:
                 return {"ok": False, "message": f"helper chmod 失败: {e2}"}
             self._run_adb(["-s", target, "shell", "echo 1 > /data/local/tmp/droiddeck_guard"], timeout=5)
-            # Stop by exact pidfile (including child nc/watcher/logcat), then clear any orphan 18199 listener
+            # Stop all stale droiddeck_helper instances + any orphan 18199 listener before starting fresh
             self._run_adb(
                 ["-s", target, "shell",
-                 'OLD=$(cat /data/local/tmp/droiddeck_helper.pid 2>/dev/null); '
-                 'if [ -n "$OLD" ]; then pkill -P "$OLD" 2>/dev/null; kill "$OLD" 2>/dev/null; fi; '
-                 'for p in $(netstat -tlnp 2>/dev/null | grep ":18199 " | grep -oE "[0-9]+/toybox" | cut -d/ -f1); do kill "$p" 2>/dev/null; done; '
-                 'rm -f /data/local/tmp/droiddeck_helper.pid; sleep 0.4'],
-                timeout=6,
+                 'for p in $(ps -ef 2>/dev/null | grep droiddeck_helper | grep -v grep | sed -n "s/^[^ ]* *\\([0-9][0-9]*\\).*/\\1/p"); do kill -9 "$p" 2>/dev/null || true; done; '
+                 'for p in $(netstat -tlnp 2>/dev/null | grep ":18199 " | grep -oE "[0-9]+/toybox" | cut -d/ -f1); do kill -9 "$p" 2>/dev/null || true; done; '
+                 'rm -f /data/local/tmp/droiddeck_helper.pid /data/local/tmp/droiddeck_last_reclaim; sleep 0.4'],
+                timeout=8,
             )
             c3, _, e3 = self._run_adb(
-                ["-s", target, "shell", "nohup /data/local/tmp/droiddeck_helper.sh >/dev/null 2>&1 &"], timeout=6)
-            time.sleep(1.2)
-            c4, out4, _ = self._run_adb(["-s", target, "shell", "netstat -tln 2>/dev/null"], timeout=8)
+                ["-s", target, "shell", "(setsid /data/local/tmp/droiddeck_helper.sh </dev/null >/dev/null 2>&1 &); sleep 0.4"],
+                timeout=8,
+            )
+            time.sleep(0.8)
+            _, out4, _ = self._run_adb(["-s", target, "shell", "netstat -tln 2>/dev/null"], timeout=8)
             ok = bool(re.search(r":18199\b", out4 or ""))
-            return {"ok": ok, "message": "helper 已启动" if ok else f"helper 启动失败: {e3 or out4}"}
+            if ok:
+                msg = "helper 已自动更新并重启" if was_outdated else "helper 已启动"
+            else:
+                msg = f"helper 启动失败: {e3 or out4}"
+            return {"ok": ok, "updated": was_outdated, "message": msg}
         finally:
             if tmp:
                 try:
