@@ -1435,6 +1435,18 @@
     }
     .fs-style-pill:hover { background: rgba(255,255,255,0.22); }
     .fs-style-pill:active { transform: scale(0.92); }
+    .src-pill {
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: 2px 7px; border-radius: 999px;
+      background: rgba(255,255,255,0.16); border: 1px solid rgba(255,255,255,0.18);
+      color: #fff; font-size: 9.5px; font-weight: 700; line-height: 1.2;
+      white-space: nowrap; flex-shrink: 0; cursor: pointer;
+      transition: transform 0.15s var(--spring), background 0.15s;
+    }
+    .src-pill.large { padding: 4px 10px; font-size: 11px; border-radius: 10px; }
+    .src-pill.is-local { background: rgba(59,130,246,0.62); border-color: rgba(96,165,250,0.45); }
+    .src-pill:hover { filter: brightness(1.12); }
+    .src-pill:active { transform: scale(0.92); }
     .fs-stage-center {
       flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: center;
       text-align: center; min-height: 0; gap: 6px;
@@ -2551,6 +2563,8 @@
     let flipClockMode = false;
     let fsStyle = 0; // 0=黑胶, 1=全屏歌词, 2=海报, 3=影院视频
     let fsManualOverride = false;
+    let previewMediaSource = "pc"; // simulator-only visual toggle: pc | local
+    let previewVolSource = "pc";   // simulator-only visual toggle: pc | local
     let lastMediaTitleForAuto = "";
     const FS_STYLE_NAMES = ["黑胶", "全屏歌词", "海报", "影院视频"];
     let nightPreview = false;
@@ -3304,8 +3318,10 @@
       const tint = m.cover_color || "#3b3044";
       const playingCls = m.is_playing ? "playing" : "";
       const coverUrl = m.cover_id ? `/api/media/cover?v=${encodeURIComponent(m.cover_id)}` : "";
+      const isLocalMedia = previewMediaSource === "local";
       const actionsHtml = `
         <div class="fs-actions">
+          <button class="src-pill large ${isLocalMedia ? "is-local" : ""}" id="fsSrcPill" title="预览切换音源（实际在 LX04 端生效）">${isLocalMedia ? "本机" : "电脑"}</button>
           <button class="fs-style-pill" id="fsCycleStyle">❖ ${FS_STYLE_NAMES[effStyle]}</button>
           <button class="fs-style-pill" id="fsFoldBack" title="收起返回面板">⤡</button>
         </div>
@@ -3485,6 +3501,14 @@
           testAction({ kind: "media", value: mcBtn.dataset.mc });
         };
       });
+      const fsSrcPill = box.querySelector("#fsSrcPill");
+      if (fsSrcPill) {
+        fsSrcPill.onclick = () => {
+          previewMediaSource = previewMediaSource === "local" ? "pc" : "local";
+          renderFullscreenMediaPreview();
+          renderDeck();
+        };
+      }
       box.querySelectorAll("[data-vcmd]").forEach(vBtn => {
         vBtn.onclick = () => {
           triggerButtonMicroAnim(vBtn);
@@ -3633,9 +3657,11 @@
           const artArea = isVideo
             ? `<div class="vinyl-wrap" style="width:64px;height:40px;cursor:pointer;">${coverHtml}</div>`
             : `<div class="vinyl-wrap ${playingCls}" style="width:66px;height:50px;"><div class="vinyl-disc" style="width:44px;height:44px;"></div>${coverHtml}</div>`;
+          const isLocalMedia = previewMediaSource === "local";
           el.innerHTML = `
             <div class="media-top">
               <span class="media-app-badge"><span class="eq-mini ${playingCls}"><i></i><i></i><i></i><i></i></span><span>${isVideo ? "🎬 " : ""}${escapeHtml(m.app || b.label || "媒体控制")}</span></span>
+              <button class="src-pill ${isLocalMedia ? "is-local" : ""}" data-src-pill="media" title="预览切换音源（实际在 LX04 端生效）">${isLocalMedia ? "本机" : "电脑"}</button>
             </div>
             <div class="media-mid">
               <div class="media-meta">
@@ -3666,6 +3692,14 @@
             vinylArea.onclick = (ev) => {
               ev.stopPropagation();
               openFullscreenMediaPreview();
+            };
+          }
+          const mediaSrcBtn = el.querySelector('[data-src-pill="media"]');
+          if (mediaSrcBtn) {
+            mediaSrcBtn.onclick = (ev) => {
+              ev.stopPropagation();
+              previewMediaSource = previewMediaSource === "local" ? "pc" : "local";
+              renderDeck();
             };
           }
         } else if (b.type === "sparkline") {
@@ -3709,20 +3743,34 @@
             const cls = i === activeIdx && vol > 0 ? "wake-bar active head" : (i <= activeIdx && vol > 0 ? "wake-bar active" : "wake-bar");
             barsHtml += `<span class="${cls}"></span>`;
           }
+          const isLocalVol = previewVolSource === "local";
+          const volSrcHtml = `<button class="src-pill ${isLocalVol ? "is-local" : ""}" data-src-pill="vol" title="预览切换音量目标（实际在 LX04 端生效）">${isLocalVol ? "本机" : "电脑"}</button>`;
           if (isHoriz) {
             el.innerHTML = `
               <div class="vol-top-row">
                 <div class="vol-head">${svgIcon("volume", 13)}<span>${escapeHtml(b.label || "音量")}</span></div>
-                <div class="vol-pill"><span class="vol-num">${isMuted ? 0 : vol}</span><small>%</small></div>
+                <div style="display:flex;align-items:center;gap:5px;">
+                  ${volSrcHtml}
+                  <div class="vol-pill"><span class="vol-num">${isMuted ? 0 : vol}</span><small>%</small></div>
+                </div>
               </div>
               <div class="vol-track horizontal" id="volTrack_${b.id}">${barsHtml}</div>
             `;
           } else {
             el.innerHTML = `
               <div class="vol-head">${svgIcon("volume", 13)}<span>${escapeHtml(b.label || "音量")}</span></div>
+              <div style="display:flex;justify-content:center;">${volSrcHtml}</div>
               <div class="vol-track vertical" id="volTrack_${b.id}">${barsHtml}</div>
               <div style="display:flex;justify-content:center;"><div class="vol-pill"><span class="vol-num">${isMuted ? 0 : vol}</span><small>%</small></div></div>
             `;
+          }
+          const volSrcBtn = el.querySelector('[data-src-pill="vol"]');
+          if (volSrcBtn) {
+            volSrcBtn.onclick = (ev) => {
+              ev.stopPropagation();
+              previewVolSource = previewVolSource === "local" ? "pc" : "local";
+              renderDeck();
+            };
           }
           const track = el.querySelector(".vol-track");
           const bars = Array.from(track.querySelectorAll(".wake-bar"));
