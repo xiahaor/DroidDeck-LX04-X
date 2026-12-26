@@ -54,10 +54,11 @@ touch $ALLOWED && chmod 666 $STATE $ALLOWED   # app uid 需要写这两个文件
       PID=$(toybox pidof com.lx04deck.app 2>/dev/null)
       if [ -z "$PID" ]; then
         SHOULD_RELAUNCH=1
-        LAST_L=$(cat "$LAUNCH_TS" 2>/dev/null || echo 0)
+        LAST_L=$(cat "$LAUNCH_TS" 2>/dev/null)
+        case "$LAST_L" in ''|*[!0-9]*) LAST_L=0 ;; esac
         NOW_S=$(date +%s 2>/dev/null || echo 0)
         DIFF_L=$((NOW_S - LAST_L))
-        if [ "$LAST_L" -gt 0 ] && [ "$DIFF_L" -ge 0 ] && [ "$DIFF_L" -lt 3 ]; then
+        if [ "$LAST_L" -gt 0 ] && [ "$DIFF_L" -ge 0 ] && [ "$DIFF_L" -lt 1 ]; then
           SHOULD_RELAUNCH=0
         else
           RESUMED=$(dumpsys activity activities 2>/dev/null | grep -m1 "mResumedActivity")
@@ -70,11 +71,14 @@ touch $ALLOWED && chmod 666 $STATE $ALLOWED   # app uid 需要写这两个文件
         fi
         if [ "$SHOULD_RELAUNCH" = "1" ]; then
           am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.lx04deck.app/.MainActivity >/dev/null 2>&1
-          sleep 0.6
+          sleep 0.9
+        else
+          sleep 0.2
         fi
+        continue
       fi
     fi
-    sleep 0.3
+    sleep 0.4
   done
 ) &
 WATCHER_PID=$!
@@ -82,14 +86,14 @@ WATCHER_PID=$!
 (
   # Event-driven foreground interceptor:
   # 1) MicoLauncher's bottom gesture bypasses KEYCODE_HOME and explicitly starts
-  #    com.xiaomi.micolauncher/.Launcher (has extras) from uid 10032.
+  #    com.xiaomi.micolauncher/.Launcher from uid 10032.
   # 2) When MicoLauncher crashes & restarts (or goes idle), it can raise
   #    LockScreenActivity on top of DroidDeck; reclaim focus only while screen is ON.
   # Stream only new ActivityManager:I lines (-T 1) with builtin case matching (~0% CPU).
   LAST_LOCK_RECLAIM=0
   logcat -T 1 -v brief -s ActivityManager:I 2>/dev/null | while IFS= read -r line; do
     case "$line" in
-      *"START u0 {"*"cmp=com.xiaomi.micolauncher/.Launcher (has extras)"*"from uid 10032"*)
+      *"START u0 {"*"cmp=com.xiaomi.micolauncher/.Launcher"*"from uid 10032"*)
         if [ "$(cat $STATE 2>/dev/null)" = "1" ]; then
           am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.lx04deck.app/.MainActivity >/dev/null 2>&1
         fi ;;
