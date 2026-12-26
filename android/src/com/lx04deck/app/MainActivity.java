@@ -4348,17 +4348,20 @@ public class MainActivity extends Activity {
                         mb.lyricPrevView.setText(hasLyric && ms.lyricPrev != null ? ms.lyricPrev : "");
                     }
                     mb.lyricView.setText(displayLyric);
+                    String prevNextShown = (mb.lyricNextView != null && mb.lyricNextView.getText() != null)
+                            ? mb.lyricNextView.getText().toString() : "";
+                    String newNextShown = "";
                     if (mb.lyricNextView != null) {
                         if (hasLyric) {
-                            mb.lyricNextView.setText(ms.lyricNext != null ? ms.lyricNext : "");
+                            newNextShown = ms.lyricNext != null ? ms.lyricNext : "";
                         } else if (mb.isFullscreen && (mb.style == 1 || mb.style == 2)) {
-                            mb.lyricNextView.setText(ms.artist != null ? ms.artist : "");
+                            newNextShown = ms.artist != null ? ms.artist : "";
                         } else if (mb.isFullscreen && mb.style == 0) {
-                            mb.lyricNextView.setText(ms.isPlaying ? "沉浸聆听中" : "已暂停播放");
-                        } else {
-                            mb.lyricNextView.setText("");
+                            newNextShown = ms.isPlaying ? "沉浸聆听中" : "已暂停播放";
                         }
+                        mb.lyricNextView.setText(newNextShown);
                     }
+                    boolean nextChanged = !newNextShown.equals(prevNextShown);
                     if (mb.lyricNext2View != null) {
                         if (hasLyric) {
                             mb.lyricNext2View.setText(ms.lyricNext2 != null ? ms.lyricNext2 : "");
@@ -4397,7 +4400,7 @@ public class MainActivity extends Activity {
                                         .setDuration(190)
                                         .start();
                             }
-                            if (mb.lyricNextView != null) {
+                            if (mb.lyricNextView != null && nextChanged) {
                                 mb.lyricNextView.animate().cancel();
                                 mb.lyricNextView.setTranslationY(dp(7));
                                 mb.lyricNextView.setAlpha(0.35f);

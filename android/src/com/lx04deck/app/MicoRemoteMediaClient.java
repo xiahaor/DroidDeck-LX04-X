@@ -62,7 +62,7 @@ final class MicoRemoteMediaClient {
     private static final int MAX_COVER_PX = 256;
     private static final int MAX_COVER_BYTES = 4 * 1024 * 1024;
     private static final long MAX_DISK_CACHE_BYTES = 5L * 1024L * 1024L;
-    private static final int CACHE_SCHEMA_VERSION = 3;
+    private static final int CACHE_SCHEMA_VERSION = 4;
     private static final Pattern LRC_TIME_PAT = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
     private static final Pattern PART_NUM_PAT = Pattern.compile("(?:\\bpart|\\bpt|\\bvol|第)[\\s.\\-_]*([0-9]+|[ivx]+)(?![a-z0-9])");
 
@@ -1045,31 +1045,46 @@ final class MicoRemoteMediaClient {
     private static List<LyricLine> projectTransOntoMaster(List<LyricLine> master, List<LyricLine> sourceWithTrans) {
         if (master == null || master.isEmpty()) return Collections.emptyList();
         if (sourceWithTrans == null || sourceWithTrans.isEmpty()) return master;
-        List<LyricLine> out = new ArrayList<>(master.size());
-        int lastUsed = -1;
-        for (LyricLine o : master) {
-            int bestIdx = -1;
+        String[] assigned = new String[master.size()];
+        Arrays.fill(assigned, "");
+        int lastQ = 0;
+        for (LyricLine ne : sourceWithTrans) {
+            if (ne.trans == null || ne.trans.isEmpty()) continue;
+            int bestStart = -1;
+            int bestSpan = 0;
             double bestScore = 0.0;
-            for (int j = lastUsed + 1; j < sourceWithTrans.size(); j++) {
-                LyricLine cand = sourceWithTrans.get(j);
-                long diff = cand.timeMs - o.timeMs;
-                if (diff > 4000L) break;
-                if (diff < -4000L) continue;
-                if (cand.trans == null || cand.trans.isEmpty()) continue;
-                double sim = lyricTextSimilarity(o.text, cand.text);
-                if (sim < 0.45) continue;
-                double score = sim * 100.0 - Math.abs(diff) / 1000.0 * 4.0;
-                if (score > bestScore) {
-                    bestScore = score;
-                    bestIdx = j;
+            for (int i = lastQ; i < master.size(); i++) {
+                long d = master.get(i).timeMs - ne.timeMs;
+                if (d > 4500L) break;
+                if (d < -4500L) continue;
+                StringBuilder joined = new StringBuilder();
+                for (int span = 1; span <= 3; span++) {
+                    int j = i + span - 1;
+                    if (j >= master.size()) break;
+                    if (span > 1 && master.get(j).timeMs - master.get(i).timeMs > 6500L) break;
+                    if (joined.length() > 0) joined.append(' ');
+                    joined.append(master.get(j).text);
+                    double sim = lyricTextSimilarity(joined.toString(), ne.text);
+                    if (sim < 0.50) continue;
+                    double score = sim * 100.0 - Math.abs(d) / 1000.0 * 3.0 - (span - 1) * 1.5;
+                    if (bestStart < 0 || score > bestScore) {
+                        bestScore = score;
+                        bestStart = i;
+                        bestSpan = span;
+                    }
                 }
             }
-            String tr = "";
-            if (bestIdx >= 0) {
-                tr = sourceWithTrans.get(bestIdx).trans;
-                lastUsed = bestIdx;
+            if (bestStart >= 0) {
+                for (int k = bestStart; k < bestStart + bestSpan; k++) {
+                    assigned[k] = ne.trans;
+                }
+                lastQ = bestStart + bestSpan;
             }
-            out.add(new LyricLine(o.timeMs, o.text, tr));
+        }
+        List<LyricLine> out = new ArrayList<>(master.size());
+        for (int i = 0; i < master.size(); i++) {
+            LyricLine o = master.get(i);
+            out.add(new LyricLine(o.timeMs, o.text, assigned[i]));
         }
         return out;
     }
