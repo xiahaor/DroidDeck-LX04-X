@@ -398,8 +398,8 @@ if [ "$DO_DEVICE" -eq 1 ]; then
       adb -s "$SERIAL" push "$HELPER_PATH" /data/local/tmp/droiddeck_helper.sh >/dev/null
       adb -s "$SERIAL" shell "chmod 755 /data/local/tmp/droiddeck_helper.sh"
       adb -s "$SERIAL" shell "echo 1 > /data/local/tmp/droiddeck_guard"
-      # Stop by exact pidfile (including children) and clear any orphan 18199 listener
-      adb -s "$SERIAL" shell 'OLD=$(cat /data/local/tmp/droiddeck_helper.pid 2>/dev/null); if [ -n "$OLD" ]; then pkill -P "$OLD" 2>/dev/null; kill "$OLD" 2>/dev/null; fi; for p in $(netstat -tlnp 2>/dev/null | grep ":18199 " | grep -oE "[0-9]+/toybox" | cut -d/ -f1); do kill "$p" 2>/dev/null; done; rm -f /data/local/tmp/droiddeck_helper.pid; sleep 0.4' >/dev/null 2>&1 || true
+      # Stop by exact pidfile (TERM first so trap cleanup reaps subshells/logcat) and clear orphan 18199/18200 listeners
+      adb -s "$SERIAL" shell 'OLD=$(cat /data/local/tmp/droiddeck_helper.pid 2>/dev/null); if [ -n "$OLD" ]; then kill -TERM "$OLD" 2>/dev/null || true; sleep 0.25; pkill -9 -P "$OLD" 2>/dev/null || true; kill -9 "$OLD" 2>/dev/null || true; fi; for p in $(ps -ef 2>/dev/null | grep "logcat -T 1 -v brief -s ActivityManager:I" | grep -v grep | sed -n "s/^[^ ]* *\([0-9][0-9]*\).*/\1/p"); do kill -9 "$p" 2>/dev/null || true; done; for p in $(netstat -tlnp 2>/dev/null | grep -E ":(18199|18200) " | grep -oE "[0-9]+/toybox" | cut -d/ -f1); do kill -9 "$p" 2>/dev/null || true; done; rm -f /data/local/tmp/droiddeck_helper.pid; sleep 0.3' >/dev/null 2>&1 || true
       # Separate adb shell call for nohup so chmod/&& doesn't inherit adbd FDs and hang
       adb -s "$SERIAL" shell "nohup /data/local/tmp/droiddeck_helper.sh >/dev/null 2>&1 &"
       ok "已推送并启动单实例守护脚本"

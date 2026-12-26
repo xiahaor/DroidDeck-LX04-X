@@ -539,12 +539,16 @@ class ScrcpyManager:
             if c2 != 0:
                 return {"ok": False, "message": f"helper chmod 失败: {e2}"}
             self._run_adb(["-s", target, "shell", "echo 1 > /data/local/tmp/droiddeck_guard"], timeout=5)
-            # Stop all stale droiddeck_helper instances + any orphan 18199 listener before starting fresh
+            # Stop all stale droiddeck_helper instances (TERM first so trap cleanup reaps subshells/logcat)
+            # and clear any orphan 18199/18200 listeners before starting fresh.
             self._run_adb(
                 ["-s", target, "shell",
+                 'OLD=$(cat /data/local/tmp/droiddeck_helper.pid 2>/dev/null); '
+                 'if [ -n "$OLD" ]; then kill -TERM "$OLD" 2>/dev/null || true; sleep 0.25; fi; '
                  'for p in $(ps -ef 2>/dev/null | grep droiddeck_helper | grep -v grep | sed -n "s/^[^ ]* *\\([0-9][0-9]*\\).*/\\1/p"); do kill -9 "$p" 2>/dev/null || true; done; '
-                 'for p in $(netstat -tlnp 2>/dev/null | grep ":18199 " | grep -oE "[0-9]+/toybox" | cut -d/ -f1); do kill -9 "$p" 2>/dev/null || true; done; '
-                 'rm -f /data/local/tmp/droiddeck_helper.pid /data/local/tmp/droiddeck_last_reclaim; sleep 0.4'],
+                 'for p in $(ps -ef 2>/dev/null | grep "logcat -T 1 -v brief -s ActivityManager:I" | grep -v grep | sed -n "s/^[^ ]* *\\([0-9][0-9]*\\).*/\\1/p"); do kill -9 "$p" 2>/dev/null || true; done; '
+                 'for p in $(netstat -tlnp 2>/dev/null | grep -E ":(18199|18200) " | grep -oE "[0-9]+/toybox" | cut -d/ -f1); do kill -9 "$p" 2>/dev/null || true; done; '
+                 'rm -f /data/local/tmp/droiddeck_helper.pid /data/local/tmp/droiddeck_last_reclaim; sleep 0.3'],
                 timeout=8,
             )
             c3, _, e3 = self._run_adb(
