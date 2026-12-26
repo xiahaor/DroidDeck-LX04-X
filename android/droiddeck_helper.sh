@@ -56,7 +56,7 @@ reclaim_home() {
     fi
   fi
   echo "$NOW_R" > "$RECLAIM_TS" 2>/dev/null
-  am start -a android.intent.action.MAIN -c android.intent.category.HOME -f 0x10010000 -n com.lx04deck.app/.MainActivity >/dev/null 2>&1
+  am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.lx04deck.app/.MainActivity >/dev/null 2>&1
 }
 
 (
