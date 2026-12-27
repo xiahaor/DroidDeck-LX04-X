@@ -81,6 +81,8 @@ def fetch_weather_by_coords(lat: float, lon: float, display_city: str) -> Option
         return {
             "ok": True,
             "city": display_city,
+            "lat": round(float(lat), 4),
+            "lon": round(float(lon), 4),
             "temp": cur_temp,
             "desc": cur_desc,
             "icon": cur_icon,

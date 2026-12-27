@@ -315,6 +315,7 @@ public class MainActivity extends Activity {
         registerVolumeReceiver();
         ui.postDelayed(localClockTick, Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L)));
         ui.postDelayed(localLyricTick, 600L);
+        ui.postDelayed(offlineWeatherTask, 3000L);
 
         if (!currentHost.isEmpty()) {
             connectToHost(currentHost, currentPort);
@@ -327,9 +328,20 @@ public class MainActivity extends Activity {
     private static final String KEY_SERVER_NAME = "server_name";
     private static final String KEY_KIOSK_MODE = "kiosk_mode";
     private static final String KEY_WEATHER_JSON = "weather_json";
+    private static final String KEY_WEATHER_UPDATED_MS = "weather_updated_ms";
+    private static final String KEY_WEATHER_LAT = "weather_lat";
+    private static final String KEY_WEATHER_LON = "weather_lon";
+    private static final String KEY_WEATHER_LAT_CITY = "weather_lat_city";
+    private static final String KEY_WEATHER_SYNCED_CITY = "weather_synced_city";
+    private static final long OFFLINE_WEATHER_REFRESH_MS = 30L * 60L * 1000L;
+    private static final long OFFLINE_WEATHER_RETRY_MS = 90L * 1000L;
     private static final String KEY_AGENTS_JSON = "agents_json";
     private static final String KEY_VOLUME = "last_volume";
     private String lastPersistedWeather = "";
+    private long lastWeatherUpdatedMs = 0L;
+    private long lastOfflineWeatherAttemptMs = 0L;
+    private boolean offlineWeatherFetching = false;
+    private final Runnable offlineWeatherTask = () -> maybeFetchOfflineWeather(false);
     private String lastPersistedAgents = "";
     private int lastPersistedVolume = -1;
 
@@ -420,6 +432,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 refreshOfflineMediaUi(null);
+                maybeFetchOfflineWeather(false);
             }
             long nextDelay = connected ? 15000L : Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L));
             ui.postDelayed(this, nextDelay);
@@ -496,10 +509,42 @@ public class MainActivity extends Activity {
             android.content.SharedPreferences.Editor ed = null;
             org.json.JSONObject wObj = metricsObj.optJSONObject("weather");
             if (wObj != null && wObj.optBoolean("ok", false)) {
+                long now = System.currentTimeMillis();
                 String wStr = wObj.toString();
-                if (!wStr.equals(lastPersistedWeather)) {
-                    lastPersistedWeather = wStr;
-                    ed = prefs.edit().putString(KEY_WEATHER_JSON, wStr);
+                String wCity = wObj.optString("city", "").trim();
+                boolean hasCoords = wObj.has("lat") && wObj.has("lon");
+                double wLat = hasCoords ? wObj.optDouble("lat", Double.NaN) : Double.NaN;
+                double wLon = hasCoords ? wObj.optDouble("lon", Double.NaN) : Double.NaN;
+                boolean validCoords = hasCoords
+                        && !Double.isNaN(wLat) && !Double.isNaN(wLon)
+                        && !Double.isInfinite(wLat) && !Double.isInfinite(wLon);
+                boolean cityChanged = !wCity.isEmpty() && !wCity.equals(prefs.getString(KEY_WEATHER_SYNCED_CITY, ""));
+                boolean coordsMissingOrChanged = validCoords && (
+                        !prefs.contains(KEY_WEATHER_LAT)
+                        || !wCity.equals(prefs.getString(KEY_WEATHER_LAT_CITY, ""))
+                        || Double.compare(wLat, Double.longBitsToDouble(prefs.getLong(KEY_WEATHER_LAT, 0L))) != 0
+                        || Double.compare(wLon, Double.longBitsToDouble(prefs.getLong(KEY_WEATHER_LON, 0L))) != 0);
+                boolean needSaveWeather = !wStr.equals(lastPersistedWeather);
+                boolean needSaveTime = needSaveWeather || lastWeatherUpdatedMs <= 0L
+                        || (now - lastWeatherUpdatedMs) > 5L * 60L * 1000L;
+                if (needSaveWeather || needSaveTime || cityChanged || coordsMissingOrChanged) {
+                    ed = prefs.edit();
+                    if (needSaveWeather) {
+                        lastPersistedWeather = wStr;
+                        ed.putString(KEY_WEATHER_JSON, wStr);
+                    }
+                    if (needSaveTime) {
+                        lastWeatherUpdatedMs = now;
+                        ed.putLong(KEY_WEATHER_UPDATED_MS, now);
+                    }
+                    if (cityChanged) {
+                        ed.putString(KEY_WEATHER_SYNCED_CITY, wCity);
+                    }
+                    if (coordsMissingOrChanged) {
+                        ed.putLong(KEY_WEATHER_LAT, Double.doubleToRawLongBits(wLat))
+                                .putLong(KEY_WEATHER_LON, Double.doubleToRawLongBits(wLon))
+                                .putString(KEY_WEATHER_LAT_CITY, wCity);
+                    }
                 }
             }
             org.json.JSONObject aObj = metricsObj.optJSONObject("agents");
@@ -525,6 +570,7 @@ public class MainActivity extends Activity {
         try {
             kioskMode = prefs.getBoolean(KEY_KIOSK_MODE, kioskMode);
             String wStr = prefs.getString(KEY_WEATHER_JSON, "");
+            lastWeatherUpdatedMs = prefs.getLong(KEY_WEATHER_UPDATED_MS, 0L);
             if (!wStr.isEmpty()) {
                 lastPersistedWeather = wStr;
                 latestMetrics.weather = DeckModels.WeatherState.fromJson(new org.json.JSONObject(wStr));
@@ -549,6 +595,69 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             android.util.Log.i("DroidDeckRestore", "failed: " + e);
         }
+    }
+
+    private void maybeFetchOfflineWeather(boolean force) {
+        if (connected || offlineWeatherFetching || isFinishing() || isDestroyed() || replacedByNewInstance) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        boolean hasWeather = latestMetrics != null && latestMetrics.weather != null && latestMetrics.weather.ok;
+        if (!force) {
+            if (hasWeather && lastWeatherUpdatedMs > 0L
+                    && now >= lastWeatherUpdatedMs
+                    && (now - lastWeatherUpdatedMs) < OFFLINE_WEATHER_REFRESH_MS) {
+                return;
+            }
+            if (lastOfflineWeatherAttemptMs > 0L
+                    && now >= lastOfflineWeatherAttemptMs
+                    && (now - lastOfflineWeatherAttemptMs) < OFFLINE_WEATHER_RETRY_MS) {
+                return;
+            }
+        }
+        String syncedCity = prefs.getString(KEY_WEATHER_SYNCED_CITY, "").trim();
+        if (syncedCity.isEmpty() && hasWeather && latestMetrics.weather.city != null) {
+            syncedCity = latestMetrics.weather.city.trim();
+        }
+        final String cachedCity = syncedCity;
+        final Double cachedLat = prefs.contains(KEY_WEATHER_LAT)
+                ? Double.longBitsToDouble(prefs.getLong(KEY_WEATHER_LAT, 0L)) : null;
+        final Double cachedLon = prefs.contains(KEY_WEATHER_LON)
+                ? Double.longBitsToDouble(prefs.getLong(KEY_WEATHER_LON, 0L)) : null;
+        final String cachedLatCity = prefs.getString(KEY_WEATHER_LAT_CITY, "");
+
+        offlineWeatherFetching = true;
+        lastOfflineWeatherAttemptMs = now;
+        Thread t = new Thread(() -> {
+            final OfflineWeatherFetcher.Result res =
+                    OfflineWeatherFetcher.fetch(cachedCity, cachedLat, cachedLon, cachedLatCity);
+            ui.post(() -> {
+                offlineWeatherFetching = false;
+                if (isFinishing() || isDestroyed() || replacedByNewInstance || connected) return;
+                if (res == null || res.weatherJson == null || !res.weatherJson.optBoolean("ok", false)) {
+                    return;
+                }
+                long updatedAt = System.currentTimeMillis();
+                String wStr = res.weatherJson.toString();
+                lastPersistedWeather = wStr;
+                lastWeatherUpdatedMs = updatedAt;
+                android.content.SharedPreferences.Editor ed = prefs.edit()
+                        .putString(KEY_WEATHER_JSON, wStr)
+                        .putLong(KEY_WEATHER_UPDATED_MS, updatedAt);
+                if (res.location != null) {
+                    ed.putLong(KEY_WEATHER_LAT, Double.doubleToRawLongBits(res.location.lat))
+                            .putLong(KEY_WEATHER_LON, Double.doubleToRawLongBits(res.location.lon))
+                            .putString(KEY_WEATHER_LAT_CITY, res.location.city);
+                }
+                ed.apply();
+                if (latestMetrics != null) {
+                    latestMetrics.weather = DeckModels.WeatherState.fromJson(res.weatherJson);
+                }
+                refreshLiveMetrics();
+            });
+        }, "offline-weather");
+        t.setDaemon(true);
+        t.start();
     }
 
     @Override
@@ -814,6 +923,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(localClockTick);
         ui.removeCallbacks(localLyricTick);
         ui.removeCallbacks(localPomoTick);
+        ui.removeCallbacks(offlineWeatherTask);
         if (notifMorphAnim != null) {
             notifMorphAnim.cancel();
             notifMorphAnim = null;
@@ -1533,6 +1643,7 @@ public class MainActivity extends Activity {
                 ui.post(() -> {
                     if (gen != wsGen) return;
                     connected = true;
+                    ui.removeCallbacks(offlineWeatherTask);
                     statusDot.setTextColor(Color.parseColor("#22C55E"));
                     try {
                         JSONObject hello = new JSONObject();
@@ -1570,6 +1681,8 @@ public class MainActivity extends Activity {
                             : "已断开 (" + host + ") · 3秒后重连");
                     ui.removeCallbacks(reconnectTask);
                     if (!authFailed) ui.postDelayed(reconnectTask, 3000);
+                    ui.removeCallbacks(offlineWeatherTask);
+                    ui.postDelayed(offlineWeatherTask, 5000L);
                 });
             }
         };
