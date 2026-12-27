@@ -3993,7 +3993,7 @@
             el.innerHTML = `
               <div class="agent-head">
                 <div class="agent-title"><span class="agent-dot"></span>${escapeHtml(titleText)}</div>
-                ${cSpan >= 2 ? `<span class="agent-today-pill green">${balFmt.isPoints ? "积分模式" : "实时余额"}</span>` : ""}
+                ${cSpan >= 2 ? `<span class="agent-today-pill green">${ag.configured ? (balFmt.isPoints ? "积分模式" : "实时余额") : "未配置 Key"}</span>` : ""}
               </div>
               <div class="agent-hero-center">
                 ${nfBig}
@@ -4014,7 +4014,7 @@
               const nfSpend = buildNumberFlowHtml(`ag_${b.id}_spend`, todayFmt.main, cSpan === 1 ? 12 : 14, todayFmt.suffix);
               el.innerHTML = `
                 <div class="agent-head">
-                  <div class="agent-title"><span class="agent-dot blue"></span>${escapeHtml(platBadge)}</div>
+                  <div class="agent-title"><span class="agent-dot blue"></span>${escapeHtml(platBadge + demoTag)}</div>
                   <div style="display:flex;align-items:center;gap:4px;">${nfSpend}${cSpan >= 2 ? `<span class="agent-today-pill ${dp <= 0 ? 'green' : ''}">${dpTxt}</span>` : ""}</div>
                 </div>
                 <div class="agent-viz-row">
