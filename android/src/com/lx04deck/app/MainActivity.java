@@ -628,34 +628,128 @@ public class MainActivity extends Activity {
         return isDefaultHomeApp();
     }
 
+    private void styleDarkDialog(AlertDialog dialog, View card, int widthDp) {
+        dialog.show();
+        android.view.Window win = dialog.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            WindowManager.LayoutParams lp = win.getAttributes();
+            lp.dimAmount = 0.72f;
+            int maxW = Math.max(dp(280), getResources().getDisplayMetrics().widthPixels - dp(36));
+            lp.width = Math.min(dp(widthDp), maxW);
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            win.setAttributes(lp);
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        card.setScaleX(0.93f);
+        card.setScaleY(0.93f);
+        card.setAlpha(0f);
+        card.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .alpha(1f)
+                .setDuration(190)
+                .setInterpolator(new DecelerateInterpolator(2.0f))
+                .start();
+    }
+
+    private EditText makeDarkInput(String hint, String value, float textSp, int inputType) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setHintTextColor(Color.parseColor("#64748B"));
+        et.setText(value);
+        et.setTextColor(Color.WHITE);
+        et.setTextSize(textSp);
+        et.setSingleLine(true);
+        et.setInputType(inputType);
+        et.setBackground(cardBg(Color.parseColor("#181B24"), 14, true));
+        et.setPadding(dp(12), dp(9), dp(12), dp(9));
+        return et;
+    }
+
     /** Kiosk exit: confirm, then leave the app (system falls back to the other launcher). */
     private void exitKioskConfirm() {
-        new AlertDialog.Builder(this)
-                .setTitle("退出 DroidDeck")
-                .setMessage("退出后将回到系统桌面（MicoLauncher）。确认退出？")
-                .setPositiveButton("退出", (d, w) -> {
-                    // Full exit: stop all background activity (the device is a 1GB-RAM
-                    // speaker; leaving the dashboard running in the background makes the
-                    // whole system sluggish). The Home ROLE is untouched — pressing Home
-                    // after this just cold-starts the dashboard again (~1s).
-                    userExit = true;
-                    try {
-                        // Tell the root helper watcher not to re-front us.
-                        java.io.FileWriter fw = new java.io.FileWriter("/data/local/tmp/droiddeck_guard", false);
-                        fw.write("0");
-                        fw.close();
-                    } catch (Exception ignored) {
-                    }
-                    stopHomeGuard();
-                    if (android.os.Build.VERSION.SDK_INT >= 21) {
-                        finishAndRemoveTask();
-                    } else {
-                        finishAffinity();
-                    }
-                    ui.postDelayed(() -> android.os.Process.killProcess(android.os.Process.myPid()), 150);
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(cardBg(Color.parseColor("#0D0F14"), 28, true));
+        card.setPadding(dp(26), dp(24), dp(26), dp(22));
+
+        TextView title = new TextView(this);
+        title.setText("退出 DroidDeck");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(19f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.bottomMargin = dp(10);
+        card.addView(title, tLp);
+
+        TextView msg = new TextView(this);
+        msg.setText("退出后将回到系统桌面（MicoLauncher）。\n确认退出？");
+        msg.setTextColor(Color.parseColor("#94A3B8"));
+        msg.setTextSize(13.5f);
+        msg.setGravity(Gravity.CENTER);
+        msg.setLineSpacing(dp(3), 1f);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mLp.bottomMargin = dp(22);
+        card.addView(msg, mLp);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        TextView cancelBtn = new TextView(this);
+        cancelBtn.setText("取消");
+        cancelBtn.setTextColor(Color.parseColor("#E2E8F0"));
+        cancelBtn.setTextSize(14.5f);
+        cancelBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setBackground(cardBg(Color.parseColor("#1E222E"), 22, true));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        cLp.rightMargin = dp(8);
+        btnRow.addView(cancelBtn, cLp);
+
+        TextView exitBtn = new TextView(this);
+        exitBtn.setText("退出");
+        exitBtn.setTextColor(Color.WHITE);
+        exitBtn.setTextSize(14.5f);
+        exitBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        exitBtn.setGravity(Gravity.CENTER);
+        exitBtn.setBackground(cardBg(Color.parseColor("#DC2626"), 22, false));
+        LinearLayout.LayoutParams eLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        eLp.leftMargin = dp(8);
+        btnRow.addView(exitBtn, eLp);
+
+        card.addView(btnRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        AlertDialog dialog = new AlertDialog.Builder(this).setView(card).create();
+        attachSpringTap(cancelBtn, dialog::dismiss);
+        attachSpringTap(exitBtn, () -> {
+            dialog.dismiss();
+            // Full exit: stop all background activity (the device is a 1GB-RAM
+            // speaker; leaving the dashboard running in the background makes the
+            // whole system sluggish). The Home ROLE is untouched — pressing Home
+            // after this just cold-starts the dashboard again (~1s).
+            userExit = true;
+            try {
+                // Tell the root helper watcher not to re-front us.
+                java.io.FileWriter fw = new java.io.FileWriter("/data/local/tmp/droiddeck_guard", false);
+                fw.write("0");
+                fw.close();
+            } catch (Exception ignored) {
+            }
+            stopHomeGuard();
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                finishAndRemoveTask();
+            } else {
+                finishAffinity();
+            }
+            ui.postDelayed(() -> android.os.Process.killProcess(android.os.Process.myPid()), 150);
+        });
+        styleDarkDialog(dialog, card, 400);
     }
 
     @Override
@@ -4923,12 +5017,50 @@ public class MainActivity extends Activity {
     }
 
     private void showConnectDialog() {
-        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
-        scroll.setFillViewport(false);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(cardBg(Color.parseColor("#0D0F14"), 28, true));
+        card.setPadding(dp(22), dp(18), dp(22), dp(18));
 
+        // Header
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hLp.bottomMargin = dp(12);
+
+        TextView title = new TextView(this);
+        title.setText("连接电脑");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(18f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView badge = new TextView(this);
+        badge.setText("DroidDeck");
+        badge.setTextColor(Color.parseColor("#7DD3FC"));
+        badge.setTextSize(11f);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setBackground(cardBg(Color.parseColor("#1A38BDF8"), 12, true));
+        badge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        header.addView(badge);
+        card.addView(header, hLp);
+
+        final int maxScrollH = Math.max(dp(110), getResources().getDisplayMetrics().heightPixels - dp(185));
+        ScrollView scroll = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int capped = View.MeasureSpec.makeMeasureSpec(maxScrollH, View.MeasureSpec.AT_MOST);
+                super.onMeasure(widthMeasureSpec, capped);
+            }
+        };
+        scroll.setFillViewport(false);
+        scroll.setVerticalScrollBarEnabled(true);
+        scroll.setVerticalFadingEdgeEnabled(true);
+        scroll.setFadingEdgeLength(dp(14));
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(8), dp(16), dp(4));
         scroll.addView(box);
 
         // Quick actions at top so they are never crushed off-screen on 800x480
@@ -4936,25 +5068,27 @@ public class MainActivity extends Activity {
         quickRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        qLp.bottomMargin = dp(8);
+        qLp.bottomMargin = dp(10);
 
-        Button scanBtn = new Button(this);
+        TextView scanBtn = new TextView(this);
         scanBtn.setText("自动搜索电脑");
         scanBtn.setTextColor(Color.WHITE);
-        scanBtn.setTextSize(13f);
-        scanBtn.setAllCaps(false);
-        scanBtn.setBackground(cardBg(Color.parseColor("#2563EB"), 10, false));
-        LinearLayout.LayoutParams scanLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        scanBtn.setTextSize(13.5f);
+        scanBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        scanBtn.setGravity(Gravity.CENTER);
+        scanBtn.setBackground(cardBg(Color.parseColor("#2563EB"), 20, false));
+        LinearLayout.LayoutParams scanLp = new LinearLayout.LayoutParams(0, dp(40), 1f);
         scanLp.rightMargin = dp(6);
         quickRow.addView(scanBtn, scanLp);
 
-        Button usbBtn = new Button(this);
+        TextView usbBtn = new TextView(this);
         usbBtn.setText("USB 有线直连");
-        usbBtn.setTextColor(Color.WHITE);
-        usbBtn.setTextSize(13f);
-        usbBtn.setAllCaps(false);
-        usbBtn.setBackground(cardBg(Color.parseColor("#334155"), 10, false));
-        LinearLayout.LayoutParams usbLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        usbBtn.setTextColor(Color.parseColor("#E2E8F0"));
+        usbBtn.setTextSize(13.5f);
+        usbBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        usbBtn.setGravity(Gravity.CENTER);
+        usbBtn.setBackground(cardBg(Color.parseColor("#1E222E"), 20, true));
+        LinearLayout.LayoutParams usbLp = new LinearLayout.LayoutParams(0, dp(40), 1f);
         usbLp.leftMargin = dp(6);
         quickRow.addView(usbBtn, usbLp);
         box.addView(quickRow, qLp);
@@ -4963,62 +5097,88 @@ public class MainActivity extends Activity {
         LinearLayout hostsContainer = new LinearLayout(this);
         hostsContainer.setOrientation(LinearLayout.VERTICAL);
         hostsContainer.setVisibility(View.GONE);
-        box.addView(hostsContainer);
+        LinearLayout.LayoutParams hcLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hcLp.bottomMargin = dp(4);
+        box.addView(hostsContainer, hcLp);
 
         // IP + Port side-by-side on one compact row
         LinearLayout addrRow = new LinearLayout(this);
         addrRow.setOrientation(LinearLayout.HORIZONTAL);
-        EditText ipInput = new EditText(this);
-        ipInput.setHint("电脑 IP，如 192.168.31.219");
-        ipInput.setText(currentHost);
-        ipInput.setTextSize(13.5f);
-        ipInput.setSingleLine(true);
-        ipInput.setPadding(dp(6), dp(6), dp(6), dp(6));
+        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        aLp.bottomMargin = dp(8);
+
+        EditText ipInput = makeDarkInput("电脑 IP，如 192.168.31.219", currentHost, 13.5f, InputType.TYPE_CLASS_TEXT);
         LinearLayout.LayoutParams ipLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2.4f);
-        ipLp.rightMargin = dp(6);
+        ipLp.rightMargin = dp(8);
         addrRow.addView(ipInput, ipLp);
 
-        EditText portInput = new EditText(this);
-        portInput.setHint("端口");
-        portInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        portInput.setText(String.valueOf(currentPort));
-        portInput.setTextSize(13.5f);
-        portInput.setSingleLine(true);
-        portInput.setPadding(dp(6), dp(6), dp(6), dp(6));
+        EditText portInput = makeDarkInput("端口", String.valueOf(currentPort), 13.5f, InputType.TYPE_CLASS_NUMBER);
         addrRow.addView(portInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        box.addView(addrRow);
+        box.addView(addrRow, aLp);
 
-        EditText tokenInput = new EditText(this);
-        tokenInput.setHint("配对令牌（局域网免填）");
-        tokenInput.setText(currentToken);
-        tokenInput.setTextSize(12.5f);
-        tokenInput.setSingleLine(true);
-        tokenInput.setPadding(dp(6), dp(6), dp(6), dp(6));
-        box.addView(tokenInput);
+        EditText tokenInput = makeDarkInput("配对令牌（局域网免填）", currentToken, 12.5f, InputType.TYPE_CLASS_TEXT);
+        LinearLayout.LayoutParams tkLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tkLp.bottomMargin = dp(14);
+        box.addView(tokenInput, tkLp);
 
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("连接电脑 (DroidDeck)")
-                .setView(scroll)
-                .setPositiveButton("连接", (d, w) -> {
-                    String h = ipInput.getText().toString().trim();
-                    int p = 18191;
-                    try {
-                        p = Integer.parseInt(portInput.getText().toString().trim());
-                    } catch (Exception ignored) {
-                        Toast.makeText(this, "端口无效，请填写 1-65535", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    if (p < 1 || p > 65535) {
-                        Toast.makeText(this, "端口必须在 1-65535 之间", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    String t = tokenInput.getText().toString().trim();
-                    if (!h.isEmpty()) saveAndConnect(h, p, t);
-                })
-                .setNegativeButton("取消", null)
-                .create();
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        scanBtn.setOnClickListener(v -> {
+        // Bottom pill actions
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        TextView cancelBtn = new TextView(this);
+        cancelBtn.setText("取消");
+        cancelBtn.setTextColor(Color.parseColor("#E2E8F0"));
+        cancelBtn.setTextSize(14f);
+        cancelBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setBackground(cardBg(Color.parseColor("#1E222E"), 22, true));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        cLp.rightMargin = dp(8);
+        btnRow.addView(cancelBtn, cLp);
+
+        TextView okBtn = new TextView(this);
+        okBtn.setText("连接");
+        okBtn.setTextColor(Color.WHITE);
+        okBtn.setTextSize(14f);
+        okBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        okBtn.setGravity(Gravity.CENTER);
+        okBtn.setBackground(cardBg(Color.parseColor("#2563EB"), 22, false));
+        LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        oLp.leftMargin = dp(8);
+        btnRow.addView(okBtn, oLp);
+        card.addView(btnRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        AlertDialog dialog = new AlertDialog.Builder(this).setView(card).create();
+
+        attachSpringTap(cancelBtn, dialog::dismiss);
+        attachSpringTap(okBtn, () -> {
+            String h = ipInput.getText().toString().trim();
+            int p = 18191;
+            try {
+                p = Integer.parseInt(portInput.getText().toString().trim());
+            } catch (Exception ignored) {
+                Toast.makeText(this, "端口无效，请填写 1-65535", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (p < 1 || p > 65535) {
+                Toast.makeText(this, "端口必须在 1-65535 之间", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String t = tokenInput.getText().toString().trim();
+            if (!h.isEmpty()) {
+                dialog.dismiss();
+                saveAndConnect(h, p, t);
+            }
+        });
+
+        attachSpringTap(scanBtn, () -> {
             scanBtn.setText("搜索中...");
             scanBtn.setEnabled(false);
             hostsContainer.removeAllViews();
@@ -5034,18 +5194,18 @@ public class MainActivity extends Activity {
                 hostsContainer.setVisibility(View.VISIBLE);
                 for (DiscoveryClient.HostOffer offer : hosts) {
                     TextView row = new TextView(this);
-                    row.setText("● " + offer.name + "  (" + offer.host + ":" + offer.port + ")");
+                    row.setText("●  " + offer.name + "  (" + offer.host + ":" + offer.port + ")");
                     row.setTextColor(Color.WHITE);
                     row.setTextSize(12.5f);
                     row.setSingleLine(true);
                     row.setEllipsize(TextUtils.TruncateAt.END);
                     row.setGravity(Gravity.CENTER_VERTICAL);
-                    row.setBackground(cardBg(Color.parseColor("#1E3A5F"), 8, true));
-                    row.setPadding(dp(8), dp(8), dp(8), dp(8));
+                    row.setBackground(cardBg(Color.parseColor("#16233B"), 16, true));
+                    row.setPadding(dp(12), dp(9), dp(12), dp(9));
                     LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                     rLp.bottomMargin = dp(6);
-                    row.setOnClickListener(rv -> {
+                    attachSpringTap(row, () -> {
                         dialog.dismiss();
                         saveAndConnect(offer.host, offer.port, "");
                     });
@@ -5054,14 +5214,14 @@ public class MainActivity extends Activity {
             }));
         });
 
-        usbBtn.setOnClickListener(v -> {
+        attachSpringTap(usbBtn, () -> {
             ipInput.setText("127.0.0.1");
             portInput.setText("18191");
             dialog.dismiss();
             saveAndConnect("127.0.0.1", 18191, "");
         });
 
-        dialog.show();
+        styleDarkDialog(dialog, card, 560);
     }
 
     // ---------------------------------------------------------------------
