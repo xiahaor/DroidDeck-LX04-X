@@ -11,7 +11,7 @@
 PC 端（Python 服务 + 网页控制台）跑在 KDE Plasma Wayland 上，安卓端是原生 Java APK，
 装在小米小爱触屏音箱 **LX04**（Android 8.1，800×480）上当作仪表盘/桌面使用。
 
-**项目根目录**：`/home/xiahaoran/文档/deepseek-harness/default-workspace/DroidDeck-Linux`
+**项目根目录**：`<工作区>/DroidDeck-Linux`
 （同目录下的 `DroidDeck-LX04/` 是未改动的上游克隆，仅作对照）
 
 **详细文档**：[README-Linux.md](README-Linux.md) —— 移植细节 + 进度总览，本文档只讲「怎么接手」。

@@ -355,7 +355,7 @@ class AgentBalanceTracker:
         self._results: List[Dict[str, Any]] = []
         self._last_sync_ts: float = 0.0
         self._stop = False
-        self._demo_enabled: bool = len(store.data.get("agents") or []) == 0
+        self._demo_enabled: bool = False
         self._demo_providers: List[Dict[str, Any]] = []
         self._demo_daily_by_prov: Dict[str, List[float]] = {}
         self._init_demo_data()

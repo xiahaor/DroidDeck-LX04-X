@@ -4122,25 +4122,26 @@ public class MainActivity extends Activity {
                         ? String.format(java.util.Locale.US, "%,d pts", Math.round(used14Val * rate))
                         : String.format(java.util.Locale.US, "%s%.1f", uSym, used14Val * rate);
 
+                String demoTag = ag.demo ? " · 演示" : "";
                 if ("balance_only".equals(ab.resolvedMode)) {
-                    ab.titleView.setText(platBadge);
+                    ab.titleView.setText(platBadge + demoTag);
                     if (ab.balanceView != null) ab.balanceView.setValueText(balText);
-                    ab.todayPill.setText(isPts ? "积分模式" : "实时余额");
+                    ab.todayPill.setText(ag.configured ? (isPts ? "积分模式" : "实时余额") : "未配置 Key");
                     if (ab.subView != null) ab.subView.setText("今日消耗 -" + todayText);
                 } else if ("chart_only".equals(ab.resolvedMode)) {
-                    ab.titleView.setText(platBadge + " · 用量");
+                    ab.titleView.setText(platBadge + " · 用量" + demoTag);
                     if (ab.balanceView != null) ab.balanceView.setValueText(todayText);
                     String sign = deltaPctVal >= 0 ? "+" : "";
                     ab.todayPill.setText(String.format(java.util.Locale.US, "%s%.1f%%", sign, deltaPctVal));
                     if (ab.subView != null) ab.subView.setText("14日累计 " + used14Text);
                 } else if ("heatmap_only".equals(ab.resolvedMode)) {
-                    ab.titleView.setText(platBadge + " · 活跃");
+                    ab.titleView.setText(platBadge + " · 活跃" + demoTag);
                     ab.todayPill.setText("🔥 连续 " + streakVal + " 天");
                     if (ab.subView != null) {
                         ab.subView.setText(String.format(java.util.Locale.US, "累计活跃 %d 天 · 今日 %s", activeDaysVal, todayText));
                     }
                 } else {
-                    ab.titleView.setText(platBadge);
+                    ab.titleView.setText(platBadge + demoTag);
                     if (ab.balanceView != null) ab.balanceView.setValueText(balText);
                     ab.todayPill.setText(ag.configured ? ("今日 " + todayText) : "请先在PC配置Key");
                 }
