@@ -5738,7 +5738,7 @@
       document.getElementById("cfgAutoSwitch").checked = config.server.auto_switch_pages !== false;
       document.getElementById("cfgAutoWakeDevice").checked = !!config.server.auto_wake_device;
       const kioskEl = document.getElementById("cfgKioskMode");
-      if (kioskEl) kioskEl.checked = !!config.server.kiosk_mode;
+      if (kioskEl) kioskEl.checked = config.server.kiosk_mode !== false;
       const syncAgentKeysEl = document.getElementById("cfgSyncAgentKeysOffline");
       if (syncAgentKeysEl) syncAgentKeysEl.checked = !!config.server.sync_agent_keys_offline;
       document.getElementById("cfgNotifEnabled").checked = config.server.notifications_enabled !== false;

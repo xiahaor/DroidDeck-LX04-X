@@ -1011,13 +1011,13 @@ class DeckServer:
                             await ws.send_json({"type": "ack", "ok": ok, "message": text})
                         elif cmd == "seek_back":
                             ok, text = execute_action({"kind": "hotkey", "value": "left"})
-                            await ws.send_json({"type": "ack", "ok": ok, "message": "快退"})
+                            await ws.send_json({"type": "ack", "ok": ok, "message": "快退" if ok else text})
                         elif cmd == "seek_fwd":
                             ok, text = execute_action({"kind": "hotkey", "value": "right"})
-                            await ws.send_json({"type": "ack", "ok": ok, "message": "快进"})
+                            await ws.send_json({"type": "ack", "ok": ok, "message": "快进" if ok else text})
                         elif cmd == "toggle_fullscreen":
                             ok, text = execute_action({"kind": "hotkey", "value": "f"})
-                            await ws.send_json({"type": "ack", "ok": ok, "message": "切换全屏"})
+                            await ws.send_json({"type": "ack", "ok": ok, "message": "切换全屏" if ok else text})
                         elif cmd == "force_lyrics":
                             self.media.force_load_lyrics()
                     elif mtype == "set_volume":
@@ -1026,6 +1026,8 @@ class DeckServer:
                         except (TypeError, ValueError):
                             continue
                         ok, actual = await asyncio.to_thread(set_system_volume, val)
+                        if not ok and backend.capabilities().get("session") == "headless":
+                            await ws.send_json({"type": "ack", "ok": False, "message": "无头模式不支持音量控制"})
                         await asyncio.to_thread(self.monitor.sample)
                         await self.broadcast({"type": "metrics", "metrics": self._full_metrics()})
                     elif mtype == "pomodoro_cmd":

@@ -188,10 +188,15 @@ public class DiscoveryClient {
     }
 
     public static void discoverAsync(int discoveryPort, Callback callback) {
-        discoverAsync(null, discoveryPort, "", callback);
+        discoverAsync(null, discoveryPort, "", false, callback);
     }
 
     public static void discoverAsync(Context context, int discoveryPort, String lastKnownHost, Callback callback) {
+        discoverAsync(context, discoveryPort, lastKnownHost, false, callback);
+    }
+
+    public static void discoverAsync(
+            Context context, int discoveryPort, String lastKnownHost, boolean stopEarly, Callback callback) {
         final Context appCtx = context != null ? context.getApplicationContext() : null;
         final String hintHost = lastKnownHost != null ? lastKnownHost.trim() : "";
         Thread t = new Thread(() -> {
@@ -233,7 +238,7 @@ public class DiscoveryClient {
                         + " hint=" + (hintAddr != null ? hintHost : "-"));
 
                 long start = System.currentTimeMillis();
-                long deadline = start + 2600;
+                long deadline = start + 2400;
                 long firstHitAt = 0L;
                 boolean sweepDone = false;
                 int rounds = 0;
@@ -241,10 +246,12 @@ public class DiscoveryClient {
 
                 while (System.currentTimeMillis() < deadline) {
                     long elapsed = System.currentTimeMillis() - start;
-                    if (firstHitAt > 0L && (System.currentTimeMillis() - firstHitAt) >= 450L) {
+                    if (stopEarly && firstHitAt > 0L && (System.currentTimeMillis() - firstHitAt) >= 450L) {
                         break;
                     }
-                    if (rounds == 0 || (result.isEmpty() && rounds < 3 && elapsed >= rounds * 650L)) {
+                    // Always send all broadcast rounds when stopEarly=false so a fast wired host
+                    // (e.g. NAS replying in 15ms) never suppresses slower Wi-Fi hosts (e.g. PC waking from DTIM).
+                    if (rounds == 0 || (rounds < 3 && elapsed >= rounds * 650L)) {
                         for (InetAddress target : snap.broadcasts) {
                             sendProbe(sock, req, target, discoveryPort);
                         }

@@ -97,7 +97,7 @@ public class MainActivity extends Activity {
     private boolean appDrawerMode = false;
     private float appDrawerPivotX = 0.5f;
     private float appDrawerPivotY = 0.5f;
-    private boolean kioskMode = false;
+    private boolean kioskMode = true;
     /** True while the user is intentionally leaving via the 退出 button: suppress re-front. */
     private volatile boolean userExit = false;
     private volatile boolean exitHomeLaunched = false;
@@ -301,7 +301,7 @@ public class MainActivity extends Activity {
         currentPort = prefs.getInt(KEY_PORT, 18191);
         currentToken = tokenForHost(currentHost, currentPort);
         fullscreenStyle = prefs.getInt(KEY_FS_STYLE, 0) % FS_STYLE_NAMES.length;
-        kioskMode = prefs.getBoolean(KEY_KIOSK_MODE, false);
+        kioskMode = prefs.getBoolean(KEY_KIOSK_MODE, true);
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         applyImmersiveMode();
@@ -1763,7 +1763,7 @@ public class MainActivity extends Activity {
 
     private void autoDiscoverAndConnect() {
         titleView.setText("正在局域网自动搜索电脑...");
-        DiscoveryClient.discoverAsync(getApplicationContext(), 18192, currentHost, hosts -> ui.post(() -> {
+        DiscoveryClient.discoverAsync(getApplicationContext(), 18192, currentHost, true, hosts -> ui.post(() -> {
             if (isFinishing() || isDestroyed() || replacedByNewInstance) return;
             if (!hosts.isEmpty()) {
                 DiscoveryClient.HostOffer first = hosts.get(0);
