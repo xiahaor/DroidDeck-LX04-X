@@ -407,6 +407,7 @@ class DeckServer:
                 "deck": deck,
                 "icons": collect_referenced_icons_b64(deck),
                 "kiosk": bool(srv.get("kiosk_mode", False)),
+                "offlineAgentSync": self._offline_agent_sync_payload(),
             }
         )
         return web.json_response({"ok": True, "config": saved})
@@ -524,6 +525,29 @@ class DeckServer:
             except Exception:
                 pass
         return "已更新番茄钟"
+
+    def _offline_agent_sync_payload(self) -> Dict[str, Any]:
+        srv = self.store.data.get("server", {})
+        if not bool(srv.get("sync_agent_keys_offline", False)):
+            return {"enabled": False, "providers": []}
+        items = []
+        for c in (self.store.data.get("agents") or []):
+            if not isinstance(c, dict) or c.get("enabled") is False:
+                continue
+            key = str(c.get("api_key") or "").strip()
+            if not key:
+                continue
+            items.append(
+                {
+                    "id": str(c.get("id") or ""),
+                    "name": str(c.get("name") or ""),
+                    "provider": str(c.get("provider") or "deepseek").strip().lower(),
+                    "base_url": str(c.get("base_url") or "").strip(),
+                    "currency": str(c.get("currency") or "").strip().upper(),
+                    "api_key": key,
+                }
+            )
+        return {"enabled": True, "providers": items}
 
     def _full_metrics(self) -> Dict[str, Any]:
         data = dict(self.monitor.latest)
@@ -861,6 +885,7 @@ class DeckServer:
                     "icons": collect_referenced_icons_b64(deck),
                     "metrics": init_metrics,
                     "kiosk": bool(self.store.data.get("server", {}).get("kiosk_mode", False)),
+                    "offlineAgentSync": self._offline_agent_sync_payload(),
                 }
             )
             if self.media.latest.get("cover_b64"):

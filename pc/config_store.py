@@ -41,6 +41,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "notification_duration": 6,
         "notification_ignore_apps": "",
         "kiosk_mode": False,
+        "sync_agent_keys_offline": False,
         "trust_lan": True,
         "require_token": True,
     },

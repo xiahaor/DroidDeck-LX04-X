@@ -320,6 +320,7 @@ public class MainActivity extends Activity {
         ui.postDelayed(localClockTick, Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L)));
         ui.postDelayed(localLyricTick, 600L);
         ui.postDelayed(offlineWeatherTask, 3000L);
+        ui.postDelayed(offlineAgentsTask, 4500L);
 
         if (!currentHost.isEmpty()) {
             connectToHost(currentHost, currentPort);
@@ -340,6 +341,15 @@ public class MainActivity extends Activity {
     private static final long OFFLINE_WEATHER_REFRESH_MS = 30L * 60L * 1000L;
     private static final long OFFLINE_WEATHER_RETRY_MS = 90L * 1000L;
     private static final String KEY_AGENTS_JSON = "agents_json";
+    private static final String KEY_OFFLINE_AGENTS_CFG = "offline_agents_cfg";
+    private static final String KEY_OFFLINE_AGENTS_UPDATED_MS = "offline_agents_updated_ms";
+    private static final String KEY_OFFLINE_AGENTS_DAY = "offline_agents_day";
+    private static final long OFFLINE_AGENTS_REFRESH_MS = 5L * 60L * 1000L;
+    private static final long OFFLINE_AGENTS_RETRY_MS = 90L * 1000L;
+    private long lastAgentsUpdatedMs = 0L;
+    private long lastOfflineAgentsAttemptMs = 0L;
+    private boolean offlineAgentsFetching = false;
+    private final Runnable offlineAgentsTask = () -> maybeFetchOfflineAgents(false);
     private static final String KEY_VOLUME = "last_volume";
     private String lastPersistedWeather = "";
     private long lastWeatherUpdatedMs = 0L;
@@ -437,6 +447,7 @@ public class MainActivity extends Activity {
                 }
                 refreshOfflineMediaUi(null);
                 maybeFetchOfflineWeather(false);
+                maybeFetchOfflineAgents(false);
             }
             long nextDelay = connected ? 15000L : Math.max(1000L, 60000L - (System.currentTimeMillis() % 60000L));
             ui.postDelayed(this, nextDelay);
@@ -553,11 +564,18 @@ public class MainActivity extends Activity {
             }
             org.json.JSONObject aObj = metricsObj.optJSONObject("agents");
             if (aObj != null) {
+                long now = System.currentTimeMillis();
                 String aStr = aObj.toString();
                 if (!aStr.equals(lastPersistedAgents)) {
                     lastPersistedAgents = aStr;
+                    lastAgentsUpdatedMs = now;
                     if (ed == null) ed = prefs.edit();
                     ed.putString(KEY_AGENTS_JSON, aStr);
+                    ed.putLong(KEY_OFFLINE_AGENTS_UPDATED_MS, now);
+                } else if (lastAgentsUpdatedMs <= 0L || (now - lastAgentsUpdatedMs) > 60L * 1000L) {
+                    lastAgentsUpdatedMs = now;
+                    if (ed == null) ed = prefs.edit();
+                    ed.putLong(KEY_OFFLINE_AGENTS_UPDATED_MS, now);
                 }
             }
             if (latestMetrics != null && latestMetrics.volume != lastPersistedVolume) {
@@ -580,6 +598,7 @@ public class MainActivity extends Activity {
                 latestMetrics.weather = DeckModels.WeatherState.fromJson(new org.json.JSONObject(wStr));
             }
             String aStr = prefs.getString(KEY_AGENTS_JSON, "");
+            lastAgentsUpdatedMs = prefs.getLong(KEY_OFFLINE_AGENTS_UPDATED_MS, 0L);
             if (!aStr.isEmpty()) {
                 lastPersistedAgents = aStr;
                 latestMetrics.agents = DeckModels.AgentState.fromJson(new org.json.JSONObject(aStr));
@@ -660,6 +679,96 @@ public class MainActivity extends Activity {
                 refreshLiveMetrics();
             });
         }, "offline-weather");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void handleOfflineAgentSync(JSONObject syncObj) {
+        if (syncObj == null) return;
+        try {
+            boolean enabled = syncObj.optBoolean("enabled", false);
+            if (!enabled) {
+                prefs.edit().remove(KEY_OFFLINE_AGENTS_CFG).apply();
+                ui.removeCallbacks(offlineAgentsTask);
+                android.util.Log.i("DroidDeckAgent", "offline agent key sync disabled; cleared local keys");
+                return;
+            }
+            JSONArray provs = syncObj.optJSONArray("providers");
+            if (provs != null && provs.length() > 0) {
+                prefs.edit().putString(KEY_OFFLINE_AGENTS_CFG, provs.toString()).apply();
+                android.util.Log.i("DroidDeckAgent", "synced offline agent configs count=" + provs.length());
+            } else {
+                prefs.edit().remove(KEY_OFFLINE_AGENTS_CFG).apply();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void maybeFetchOfflineAgents(boolean force) {
+        if (connected || offlineAgentsFetching || isFinishing() || isDestroyed() || replacedByNewInstance) {
+            return;
+        }
+        String cfgStr = prefs.getString(KEY_OFFLINE_AGENTS_CFG, "");
+        if (cfgStr == null || cfgStr.trim().isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        boolean hasAgents = latestMetrics != null && latestMetrics.agents != null
+                && latestMetrics.agents.providers != null && !latestMetrics.agents.providers.isEmpty();
+        if (!force) {
+            if (hasAgents && lastAgentsUpdatedMs > 0L
+                    && now >= lastAgentsUpdatedMs
+                    && (now - lastAgentsUpdatedMs) < OFFLINE_AGENTS_REFRESH_MS) {
+                return;
+            }
+            if (lastOfflineAgentsAttemptMs > 0L
+                    && now >= lastOfflineAgentsAttemptMs
+                    && (now - lastOfflineAgentsAttemptMs) < OFFLINE_AGENTS_RETRY_MS) {
+                return;
+            }
+        }
+        final JSONArray cfgs;
+        try {
+            cfgs = new JSONArray(cfgStr);
+        } catch (Exception e) {
+            return;
+        }
+        if (cfgs.length() == 0) return;
+
+        JSONObject prevSnap = null;
+        String prevJsonStr = prefs.getString(KEY_AGENTS_JSON, "");
+        if (!prevJsonStr.isEmpty()) {
+            try {
+                prevSnap = new JSONObject(prevJsonStr);
+            } catch (Exception ignored) {
+            }
+        }
+        final JSONObject fPrevSnap = prevSnap;
+        final String prevDay = prefs.getString(KEY_OFFLINE_AGENTS_DAY, "");
+
+        offlineAgentsFetching = true;
+        lastOfflineAgentsAttemptMs = now;
+        Thread t = new Thread(() -> {
+            final OfflineAgentFetcher.FetchResult res = OfflineAgentFetcher.fetch(cfgs, fPrevSnap, prevDay);
+            ui.post(() -> {
+                offlineAgentsFetching = false;
+                if (isFinishing() || isDestroyed() || replacedByNewInstance || connected) return;
+                if (res == null || res.agentsJson == null) return;
+                long updatedAt = System.currentTimeMillis();
+                String aStr = res.agentsJson.toString();
+                lastPersistedAgents = aStr;
+                lastAgentsUpdatedMs = updatedAt;
+                prefs.edit()
+                        .putString(KEY_AGENTS_JSON, aStr)
+                        .putLong(KEY_OFFLINE_AGENTS_UPDATED_MS, updatedAt)
+                        .putString(KEY_OFFLINE_AGENTS_DAY, res.dayKey)
+                        .apply();
+                if (latestMetrics != null) {
+                    latestMetrics.agents = DeckModels.AgentState.fromJson(res.agentsJson);
+                }
+                refreshLiveMetrics();
+            });
+        }, "offline-agents");
         t.setDaemon(true);
         t.start();
     }
@@ -1026,6 +1135,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(localLyricTick);
         ui.removeCallbacks(localPomoTick);
         ui.removeCallbacks(offlineWeatherTask);
+        ui.removeCallbacks(offlineAgentsTask);
         ui.removeCallbacks(exitKillTask);
         if (notifMorphAnim != null) {
             notifMorphAnim.cancel();
@@ -1747,6 +1857,7 @@ public class MainActivity extends Activity {
                     if (gen != wsGen) return;
                     connected = true;
                     ui.removeCallbacks(offlineWeatherTask);
+                    ui.removeCallbacks(offlineAgentsTask);
                     statusDot.setTextColor(Color.parseColor("#22C55E"));
                     try {
                         JSONObject hello = new JSONObject();
@@ -1786,6 +1897,8 @@ public class MainActivity extends Activity {
                     if (!authFailed) ui.postDelayed(reconnectTask, 3000);
                     ui.removeCallbacks(offlineWeatherTask);
                     ui.postDelayed(offlineWeatherTask, 5000L);
+                    ui.removeCallbacks(offlineAgentsTask);
+                    ui.postDelayed(offlineAgentsTask, 6000L);
                 });
             }
         };
@@ -1801,6 +1914,7 @@ public class MainActivity extends Activity {
                 serverName = obj.optString("serverName", "电脑");
                 kioskMode = obj.optBoolean("kiosk", kioskMode);
                 persistKioskMode(kioskMode);
+                handleOfflineAgentSync(obj.optJSONObject("offlineAgentSync"));
                 loadIconsFromJson(obj.optJSONObject("icons"));
                 deckConfig = DeckModels.DeckConfig.fromJson(obj.optJSONObject("deck"));
                 persistDeckConfig(obj.optJSONObject("deck"));
@@ -1811,6 +1925,7 @@ public class MainActivity extends Activity {
             } else if ("config".equals(type)) {
                 kioskMode = obj.optBoolean("kiosk", kioskMode);
                 persistKioskMode(kioskMode);
+                handleOfflineAgentSync(obj.optJSONObject("offlineAgentSync"));
                 loadIconsFromJson(obj.optJSONObject("icons"));
                 deckConfig = DeckModels.DeckConfig.fromJson(obj.optJSONObject("deck"));
                 persistDeckConfig(obj.optJSONObject("deck"));

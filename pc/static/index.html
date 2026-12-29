@@ -2426,7 +2426,7 @@
         </div>
         <div class="panel-card" id="agentApiSettingsCard" style="grid-column: 1 / -1;">
           <div class="panel-head">
-            <div class="panel-title">🤖 Agent API 余额与用量接入（支持多 API，Key 仅存本地电脑）</div>
+            <div class="panel-title">🤖 Agent API 余额与用量接入（支持多 API，默认 Key 仅存本地电脑）</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button type="button" class="btn" id="btnSimAgentTickSettings">🎲 模拟一笔消耗</button>
               <button type="button" class="btn primary" id="btnRefreshAllAgents">🔄 立即查询全部余额</button>
@@ -2472,6 +2472,10 @@
             <button type="button" class="btn primary" id="btnAddAgentApi">+ 添加 API 并查询</button>
             <span class="hint">添加后即可在「仪表盘布局 → ✨ 组件模板库」中拖出 Agent 余额看板卡片（支持 NumberFlow 滚轮数字 + Tremor 曲线 + 活跃热力图）</span>
           </div>
+          <label class="checkbox-row" style="margin-top:10px;">
+            <input type="checkbox" id="cfgSyncAgentKeysOffline" />
+            允许离线直连：同步已启用的 API Key 到设备端（仅建议可信家庭局域网开启；未连电脑时每 5 分钟自行查询余额，关闭后立即清除设备端 Key）
+          </label>
           <div class="agent-api-list" id="agentApiList"></div>
         </div>
       </div>
@@ -5440,6 +5444,13 @@
       config.server.auto_wake_device = ev.target.checked;
       await saveConfig(ev.target.checked ? "已开启电脑启动时自动唤醒设备" : "已关闭自动唤醒设备");
     };
+    const syncKeysEl = document.getElementById("cfgSyncAgentKeysOffline");
+    if (syncKeysEl) syncKeysEl.onchange = async (ev) => {
+      config.server.sync_agent_keys_offline = ev.target.checked;
+      await saveConfig(ev.target.checked
+        ? "已开启离线直连：已同步 API Key 到在线设备"
+        : "已关闭离线直连：已通知设备清除本地 Key");
+    };
     function syncNotifFieldsToConfig() {
       config.server.notifications_enabled = document.getElementById("cfgNotifEnabled").checked;
       config.server.notification_privacy = document.getElementById("cfgNotifPrivacy").checked;
@@ -5728,6 +5739,8 @@
       document.getElementById("cfgAutoWakeDevice").checked = !!config.server.auto_wake_device;
       const kioskEl = document.getElementById("cfgKioskMode");
       if (kioskEl) kioskEl.checked = !!config.server.kiosk_mode;
+      const syncAgentKeysEl = document.getElementById("cfgSyncAgentKeysOffline");
+      if (syncAgentKeysEl) syncAgentKeysEl.checked = !!config.server.sync_agent_keys_offline;
       document.getElementById("cfgNotifEnabled").checked = config.server.notifications_enabled !== false;
       document.getElementById("cfgNotifPrivacy").checked = !!config.server.notification_privacy;
       document.getElementById("cfgNotifDuration").value = String(config.server.notification_duration ?? 6);
