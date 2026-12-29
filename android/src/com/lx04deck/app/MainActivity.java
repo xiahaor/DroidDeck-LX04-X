@@ -100,6 +100,10 @@ public class MainActivity extends Activity {
     private boolean kioskMode = false;
     /** True while the user is intentionally leaving via the 退出 button: suppress re-front. */
     private volatile boolean userExit = false;
+    private volatile boolean exitHomeLaunched = false;
+    private volatile boolean exitFinishing = false;
+    private int internalDialogCount = 0;
+    private final Runnable exitKillTask = this::finishAndKillAfterExit;
     /** True while an external app (e.g. Mi Home / Settings) was launched from DroidDeck. */
     private volatile boolean launchedExternalApp = false;
     private final Runnable reFrontCheck = this::checkReFront;
@@ -660,20 +664,109 @@ public class MainActivity extends Activity {
         t.start();
     }
 
+    private void writeGuardState(String value) {
+        java.io.FileOutputStream fos = null;
+        try {
+            fos = new java.io.FileOutputStream("/data/local/tmp/droiddeck_guard", false);
+            fos.write(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (Exception ignored) {
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private boolean launchFallbackHome() {
+        try {
+            Intent mico = new Intent(Intent.ACTION_MAIN);
+            mico.addCategory(Intent.CATEGORY_HOME);
+            mico.setClassName("com.xiaomi.micolauncher", "com.xiaomi.micolauncher.Launcher");
+            mico.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            if (mico.resolveActivity(getPackageManager()) != null) {
+                startActivity(mico);
+                android.util.Log.i("DroidDeckGuard", "exit launched MicoLauncher");
+                return true;
+            }
+        } catch (Exception e) {
+            android.util.Log.w("DroidDeckGuard", "MicoLauncher launch failed: " + e.getMessage());
+        }
+        try {
+            Intent query = new Intent(Intent.ACTION_MAIN);
+            query.addCategory(Intent.CATEGORY_HOME);
+            List<ResolveInfo> list = getPackageManager().queryIntentActivities(query, 0);
+            if (list != null) {
+                for (ResolveInfo ri : list) {
+                    if (ri == null || ri.activityInfo == null) continue;
+                    String pkg = ri.activityInfo.packageName;
+                    String cls = ri.activityInfo.name;
+                    if (pkg == null || cls == null) continue;
+                    if (getPackageName().equals(pkg)
+                            || "com.xiaomi.mico.fallbackhome".equals(pkg)
+                            || "android".equals(pkg)) {
+                        continue;
+                    }
+                    Intent alt = new Intent(Intent.ACTION_MAIN);
+                    alt.addCategory(Intent.CATEGORY_HOME);
+                    alt.setClassName(pkg, cls);
+                    alt.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                    startActivity(alt);
+                    android.util.Log.i("DroidDeckGuard", "exit launched fallback home: " + pkg + "/" + cls);
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            android.util.Log.w("DroidDeckGuard", "fallback home launch failed: " + e.getMessage());
+        }
+        return false;
+    }
+
+    private void finishAndKillAfterExit() {
+        if (exitFinishing) return;
+        exitFinishing = true;
+        ui.removeCallbacks(exitKillTask);
+        if (android.os.Build.VERSION.SDK_INT >= 21) {
+            finishAndRemoveTask();
+        } else {
+            finishAffinity();
+        }
+        // Run off the main Handler because onDestroy() calls ui.removeCallbacksAndMessages(null),
+        // which would otherwise cancel a posted killProcess callback.
+        Thread killer = new Thread(() -> {
+            try {
+                Thread.sleep(150);
+            } catch (InterruptedException ignored) {
+            }
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }, "DDExitKill");
+        killer.setDaemon(true);
+        killer.start();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (userExit && exitHomeLaunched && !exitFinishing) {
+            finishAndKillAfterExit();
+        }
+    }
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             if (userExit || isFinishing() || isDestroyed()) return;
             launchedExternalApp = false;
-            try {
-                java.io.File guardFile = new java.io.File("/data/local/tmp/droiddeck_guard");
-                java.io.FileWriter fw = new java.io.FileWriter(guardFile, false);
-                fw.write("1");
-                fw.close();
-                android.util.Log.i("DroidDeckGuard", "wrote 1 (focus)");
-            } catch (Exception ignored) {
-            }
+            writeGuardState("1");
+            android.util.Log.i("DroidDeckGuard", "wrote 1 (focus)");
             ui.removeCallbacks(reFrontCheck);
             applyImmersiveMode();
             if (isDefaultHomeApp() && !userExit) {
@@ -682,7 +775,7 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) {
                 }
             }
-        } else if (isDefaultHomeApp() && !userExit && !launchedExternalApp) {
+        } else if (isDefaultHomeApp() && !userExit && !launchedExternalApp && internalDialogCount == 0) {
             // Home-gesture/other-launcher took the foreground. As the default Home app,
             // reclaim the screen unless the user deliberately exited or launched a 3rd-party app.
             try {
@@ -714,13 +807,13 @@ public class MainActivity extends Activity {
     }
 
     private void checkReFront() {
-        if (userExit || launchedExternalApp || isFinishing() || !kioskDefaultBehaviorEnabled()) return;
+        if (userExit || launchedExternalApp || internalDialogCount > 0 || isFinishing() || !kioskDefaultBehaviorEnabled()) return;
         // When droiddeck_helper.sh is running, let it handle Home/LockScreen reclamation using
         // mResumedActivity so we never blindly yank the user out of Mi Home / Settings.
         new Thread(() -> {
             if (LocalAdbBootstrap.isHelperAlive()) return;
             ui.post(() -> {
-                if (userExit || launchedExternalApp || isFinishing() || isDestroyed() || !kioskDefaultBehaviorEnabled()) return;
+                if (userExit || launchedExternalApp || internalDialogCount > 0 || isFinishing() || isDestroyed() || !kioskDefaultBehaviorEnabled()) return;
                 try {
                     Intent self = new Intent(MainActivity.this, MainActivity.class);
                     self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
@@ -738,6 +831,10 @@ public class MainActivity extends Activity {
     }
 
     private void styleDarkDialog(AlertDialog dialog, View card, int widthDp) {
+        internalDialogCount++;
+        dialog.setOnDismissListener(d -> {
+            if (internalDialogCount > 0) internalDialogCount--;
+        });
         dialog.show();
         android.view.Window win = dialog.getWindow();
         if (win != null) {
@@ -837,26 +934,31 @@ public class MainActivity extends Activity {
         AlertDialog dialog = new AlertDialog.Builder(this).setView(card).create();
         attachSpringTap(cancelBtn, dialog::dismiss);
         attachSpringTap(exitBtn, () -> {
-            dialog.dismiss();
-            // Full exit: stop all background activity (the device is a 1GB-RAM
-            // speaker; leaving the dashboard running in the background makes the
-            // whole system sluggish). The Home ROLE is untouched — pressing Home
-            // after this just cold-starts the dashboard again (~1s).
+            // Full exit: hand the foreground explicitly to MicoLauncher (or another
+            // non-self Home launcher) BEFORE finishing our task, otherwise Android
+            // sees an empty Home stack and immediately cold-restarts DroidDeck.
             userExit = true;
-            try {
-                // Tell the root helper watcher not to re-front us.
-                java.io.FileWriter fw = new java.io.FileWriter("/data/local/tmp/droiddeck_guard", false);
-                fw.write("0");
-                fw.close();
-            } catch (Exception ignored) {
-            }
+            exitHomeLaunched = false;
+            exitFinishing = false;
+            writeGuardState("0");
             stopHomeGuard();
-            if (android.os.Build.VERSION.SDK_INT >= 21) {
-                finishAndRemoveTask();
-            } else {
-                finishAffinity();
+            ui.removeCallbacks(reFrontCheck);
+            ui.removeCallbacks(reconnectTask);
+            if (ws != null) {
+                wsGen++;
+                try { ws.close(); } catch (Exception ignored) {}
+                ws = null;
             }
-            ui.postDelayed(() -> android.os.Process.killProcess(android.os.Process.myPid()), 150);
+            dialog.dismiss();
+            boolean switched = launchFallbackHome();
+            exitHomeLaunched = switched;
+            if (switched) {
+                // onStop() will finish & kill once MicoLauncher takes the screen;
+                // keep a safety timeout in case onStop() is delayed.
+                ui.postDelayed(exitKillTask, 800);
+            } else {
+                finishAndKillAfterExit();
+            }
         });
         styleDarkDialog(dialog, card, 400);
     }
@@ -924,6 +1026,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(localLyricTick);
         ui.removeCallbacks(localPomoTick);
         ui.removeCallbacks(offlineWeatherTask);
+        ui.removeCallbacks(exitKillTask);
         if (notifMorphAnim != null) {
             notifMorphAnim.cancel();
             notifMorphAnim = null;
@@ -1550,7 +1653,7 @@ public class MainActivity extends Activity {
 
     private void autoDiscoverAndConnect() {
         titleView.setText("正在局域网自动搜索电脑...");
-        DiscoveryClient.discoverAsync(18192, hosts -> ui.post(() -> {
+        DiscoveryClient.discoverAsync(getApplicationContext(), 18192, currentHost, hosts -> ui.post(() -> {
             if (isFinishing() || isDestroyed() || replacedByNewInstance) return;
             if (!hosts.isEmpty()) {
                 DiscoveryClient.HostOffer first = hosts.get(0);
@@ -5296,7 +5399,7 @@ public class MainActivity extends Activity {
             scanBtn.setEnabled(false);
             hostsContainer.removeAllViews();
             hostsContainer.setVisibility(View.GONE);
-            DiscoveryClient.discoverAsync(18192, hosts -> ui.post(() -> {
+            DiscoveryClient.discoverAsync(getApplicationContext(), 18192, currentHost, hosts -> ui.post(() -> {
                 if (isFinishing() || isDestroyed() || replacedByNewInstance || !dialog.isShowing()) return;
                 scanBtn.setText("自动搜索电脑");
                 scanBtn.setEnabled(true);

@@ -52,6 +52,9 @@ touch $ALLOWED && chmod 666 $STATE $ALLOWED   # app uid 需要写这两个文件
 # Shared reclaim helper keeps system transition animations untouched while avoiding
 # duplicate `am start` races between WATCHER_PID and LOGCAT_PID.
 reclaim_home() {
+  # Re-check guard state right before reclaiming to close the exit race where WATCHER_PID
+  # observed guard=1 just before MainActivity wrote 0 during Exit.
+  [ "$(cat "$STATE" 2>/dev/null)" = "1" ] || return 0
   FORCE_R="$1"
   NOW_R=$(date +%s%3N 2>/dev/null || echo 0)
   case "$NOW_R" in ''|*[!0-9]*) NOW_R=0 ;; esac
