@@ -172,19 +172,33 @@ public class DiscoveryClient {
 
     private static void sendSlash24UnicastSweep(DatagramSocket sock, byte[] req, NetworkInfoSnapshot snap, int port) {
         int sent = 0;
+        long t0 = System.currentTimeMillis();
         for (String prefix : snap.slash24Prefixes) {
+            String[] octets = prefix.split("\\.");
+            if (octets.length < 3) continue;
+            byte a, b, c;
+            try {
+                a = (byte) Integer.parseInt(octets[0]);
+                b = (byte) Integer.parseInt(octets[1]);
+                c = (byte) Integer.parseInt(octets[2]);
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            byte[] raw = new byte[]{a, b, c, 0};
             for (int host = 1; host <= 254; host++) {
                 String ip = prefix + host;
                 if (snap.selfIps.contains(ip)) continue;
                 try {
-                    byte[] raw = InetAddress.getByName(ip).getAddress();
+                    raw[3] = (byte) host;
                     sock.send(new DatagramPacket(req, req.length, InetAddress.getByAddress(raw), port));
                     sent++;
                 } catch (Exception ignored) {
                 }
             }
         }
-        Log.i(TAG, "unicast /24 fallback sweep sent=" + sent + " prefixes=" + snap.slash24Prefixes);
+        Log.i(TAG, "unicast /24 fallback sweep sent=" + sent
+                + " ms=" + (System.currentTimeMillis() - t0)
+                + " prefixes=" + snap.slash24Prefixes);
     }
 
     public static void discoverAsync(int discoveryPort, Callback callback) {
@@ -259,9 +273,17 @@ public class DiscoveryClient {
                             sendProbe(sock, req, hintAddr, discoveryPort);
                         }
                         rounds++;
-                        if (rounds == 2 && result.isEmpty() && !sweepDone && !snap.slash24Prefixes.isEmpty()) {
+                        // Home Wi-Fi APs frequently drop broadcast packets between wireless clients
+                        // while still forwarding unicast (e.g. wired NAS answers 6/6, Wi-Fi PC 0/6).
+                        // On manual scans (stopEarly=false), always run the lightweight /24 unicast
+                        // sweep (~4.5 KB) even if one host already replied to broadcast.
+                        if (rounds == 2 && !sweepDone && !snap.slash24Prefixes.isEmpty()
+                                && (!stopEarly || result.isEmpty())) {
                             sweepDone = true;
                             sendSlash24UnicastSweep(sock, req, snap, discoveryPort);
+                            // Guarantee at least 900ms after the sweep completes to collect replies.
+                            long minEnd = System.currentTimeMillis() + 900L;
+                            if (minEnd > deadline) deadline = minEnd;
                         }
                     }
                     try {
