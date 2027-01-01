@@ -163,7 +163,12 @@ def press_media_key(cmd: str) -> Tuple[bool, str]:
 # =====================================================================
 # Audio
 # =====================================================================
+_last_good_volume: int = 50
+_last_good_muted: bool = False
+
+
 def get_system_volume() -> Tuple[int, bool]:
+    global _last_good_volume, _last_good_muted
     try:
         import comtypes
         from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
@@ -176,12 +181,15 @@ def get_system_volume() -> Tuple[int, bool]:
             else:
                 interface = devices.Activate(IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None)
                 volume = ctypes.cast(interface, ctypes.POINTER(IAudioEndpointVolume))
-            level = int(round(volume.GetMasterVolumeLevelScalar() * 100))
-            return max(0, min(100, level)), bool(volume.GetMute())
+            level = max(0, min(100, int(round(volume.GetMasterVolumeLevelScalar() * 100))))
+            muted = bool(volume.GetMute())
+            _last_good_volume = level
+            _last_good_muted = muted
+            return level, muted
         finally:
             comtypes.CoUninitialize()
     except Exception:
-        return 50, False
+        return _last_good_volume, _last_good_muted
 
 
 def set_system_volume(level: int) -> Tuple[bool, int]:
@@ -256,19 +264,51 @@ def _resolve_lnk_target(path: str) -> str:
 
 def _bring_hwnd_to_front(hwnd: int) -> None:
     SW_RESTORE = 9
+    SW_SHOW = 5
     user32.IsIconic.argtypes = [wintypes.HWND]
     user32.IsIconic.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
     user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.ShowWindowAsync.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
     user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
     user32.SwitchToThisWindow.restype = None
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.SetForegroundWindow.restype = wintypes.BOOL
-    if user32.IsIconic(hwnd):
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+
+    if user32.IsIconic(hwnd) or not user32.IsWindowVisible(hwnd):
         user32.ShowWindowAsync(hwnd, SW_RESTORE)
-        time.sleep(0.04)
-    user32.SwitchToThisWindow(hwnd, True)
-    user32.SetForegroundWindow(hwnd)
+        time.sleep(0.05)
+    else:
+        user32.ShowWindowAsync(hwnd, SW_SHOW)
+
+    cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+    fg_hwnd = user32.GetForegroundWindow()
+    fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+    tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    attached_fg = False
+    attached_tgt = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
+            attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        user32.SwitchToThisWindow(hwnd, True)
+    finally:
+        if attached_tgt:
+            user32.AttachThreadInput(cur_tid, tgt_tid, False)
+        if attached_fg:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
 
 
 def _is_window_cloaked(hwnd: int) -> bool:
@@ -306,15 +346,16 @@ def focus_running_app(path_or_cmd: str) -> Tuple[bool, str]:
     if "网易云" in stem_low:
         candidates.add("cloudmusic.exe")
 
+    stem_prefix = stem_low if len(stem_low) >= 2 else ""
     pids = set()
     for proc in psutil.process_iter(["pid", "name"]):
         try:
             pname = (proc.info.get("name") or "").lower()
-            if pname in candidates:
+            if pname in candidates or (stem_prefix and pname.startswith(stem_prefix)):
                 pids.add(int(proc.info["pid"]))
         except Exception:
             continue
-    if not pids:
+    if not pids and not stem_prefix:
         return False, ""
 
     GW_OWNER = 4
@@ -323,6 +364,7 @@ def focus_running_app(path_or_cmd: str) -> Tuple[bool, str]:
     WS_EX_NOACTIVATE = 0x08000000
     noise_titles = {"default ime", "msctfime ui", "gdi+ window", "cicero ui wnd frame"}
     visible_wins = []
+    hidden_wins = []
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
@@ -349,33 +391,39 @@ def focus_running_app(path_or_cmd: str) -> Tuple[bool, str]:
     def _cb(hwnd, _lparam):
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value not in pids:
-            return True
-        if not user32.IsWindowVisible(hwnd) or not user32.IsWindowEnabled(hwnd):
-            return True
-        if user32.GetWindow(hwnd, GW_OWNER):
-            return True
-        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        if ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE):
-            return True
-        if _is_window_cloaked(hwnd):
-            return True
+        pid_hit = pid.value in pids
         tlen = user32.GetWindowTextLengthW(hwnd)
         if tlen <= 0:
             return True
         buf = ctypes.create_unicode_buffer(tlen + 1)
         user32.GetWindowTextW(hwnd, buf, tlen + 1)
         title = buf.value.strip()
-        if not title or title.lower() in noise_titles:
+        low_title = title.lower()
+        if not title or low_title in noise_titles:
             return True
+        if not pid_hit and not (stem_prefix and stem_prefix in low_title):
+            return True
+        if not user32.IsWindowEnabled(hwnd):
+            return True
+        if user32.GetWindow(hwnd, GW_OWNER):
+            return True
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        if ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE):
+            return True
+        is_vis = bool(user32.IsWindowVisible(hwnd))
+        iconic = bool(user32.IsIconic(hwnd))
         rect = wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         w = max(0, rect.right - rect.left)
         h = max(0, rect.bottom - rect.top)
-        iconic = bool(user32.IsIconic(hwnd))
-        if not iconic and (w < 120 or h < 80):
-            return True
-        visible_wins.append(((1 if iconic else 2, w * h), hwnd, title))
+        if is_vis and not _is_window_cloaked(hwnd):
+            if not iconic and (w < 120 or h < 80):
+                return True
+            score = (3 if pid_hit else 2, 1 if iconic else 2, w * h)
+            visible_wins.append((score, hwnd, title))
+        elif pid_hit and w >= 120 and h >= 80:
+            # Hidden tray-resident main window (e.g. minimized to notification area)
+            hidden_wins.append(((1 if iconic else 2, w * h), hwnd, title))
         return True
 
     user32.EnumWindows(WNDENUMPROC(_cb), 0)
@@ -383,6 +431,10 @@ def focus_running_app(path_or_cmd: str) -> Tuple[bool, str]:
         visible_wins.sort(key=lambda x: x[0], reverse=True)
         _bring_hwnd_to_front(visible_wins[0][1])
         return True, f"已呼出窗口: {os.path.splitext(os.path.basename(path_or_cmd))[0]}"
+    if hidden_wins:
+        hidden_wins.sort(key=lambda x: x[0], reverse=True)
+        _bring_hwnd_to_front(hidden_wins[0][1])
+        return True, f"已从托盘恢复窗口: {os.path.splitext(os.path.basename(path_or_cmd))[0]}"
     if is_qq:
         press_hotkey("ctrl+alt+z")
         return True, "已从托盘呼出 QQ"

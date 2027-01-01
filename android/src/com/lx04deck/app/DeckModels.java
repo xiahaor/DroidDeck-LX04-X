@@ -50,6 +50,7 @@ public class DeckModels {
                             b.iconImage = bObj.optString("icon_image", "");
                             b.appPackage = bObj.optString("app_package", "");
                             b.appActivity = bObj.optString("app_activity", "");
+                            b.pcHost = bObj.optString("pc_host", "");
                             b.color = bObj.optString("color", "#16161A");
                             b.accent = bObj.optString("accent", "#22C55E");
                             b.agentView = bObj.optString("agentView", "auto");
@@ -102,6 +103,7 @@ public class DeckModels {
         public String iconImage = "";
         public String appPackage = "";
         public String appActivity = "";
+        public String pcHost = "";
         public String color;
         public String accent;
         public String agentView = "auto";

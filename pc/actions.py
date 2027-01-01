@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 import webbrowser
 from typing import Dict, Tuple
 
@@ -56,6 +57,16 @@ def execute_action(action: Dict[str, str]) -> Tuple[bool, str]:
             if focused:
                 return True, fmsg or f"已呼出窗口: {label_name}"
             backend.launch_path(clean_path, label_name)
+            if os.name == "nt":
+                # Briefly poll so newly launched Windows apps are brought straight to the front.
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    time.sleep(0.4)
+                    try:
+                        if backend.focus_running_app(clean_path)[0]:
+                            break
+                    except Exception:
+                        break
             return True, f"已启动: {label_name}"
 
         if kind == "open_url":

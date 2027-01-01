@@ -2081,6 +2081,7 @@
               <option value="pomodoro_card">番茄钟 / 专注倒计时卡片</option>
               <option value="monitor">单指标监控卡片</option>
               <option value="app_launcher">安卓应用卡片（原生应用启动器 / 打开应用列表）</option>
+              <option value="pc_switch">一键切换电脑按钮（直连指定 IP:端口）</option>
             </select>
           </div>
 
@@ -2228,6 +2229,13 @@
                 <select id="fDeviceApp" style="flex:1;"></select>
                 <button type="button" class="btn" id="btnRefreshDeviceApps" style="padding:6px 10px;font-size:12px;white-space:nowrap;">刷新</button>
               </div>
+            </div>
+          </div>
+
+          <div id="pcSwitchFields" style="display:none;">
+            <div class="form-row">
+              <label>目标电脑地址（IP:端口，端口可省默认 18191）</label>
+              <input type="text" id="fPcHost" placeholder="如 192.168.31.219:18191" />
             </div>
           </div>
 
@@ -2622,6 +2630,7 @@
       { name: "显示桌面 (1×1)", desc: "老板键 / 一键返回桌面", icon: "monitor", color: "#10B981", tpl: { rowSpan:1, colSpan:1, type:"action", label:"显示桌面", icon:"monitor", color:"#10B981", action:{kind:"system",value:"show_desktop"} } },
       { name: "任务管理器 (1×1)", desc: "快速打开任务管理器", icon: "sliders", color: "#0EA5E9", tpl: { rowSpan:1, colSpan:1, type:"action", label:"任务管理", icon:"sliders", color:"#0EA5E9", action:{kind:"hotkey",value:"ctrl+shift+esc"} } },
       { name: "安卓应用卡片 (1×1)", desc: "点击直接启动设备上安装的原生应用；留空包名则打开应用列表抽屉", icon: "apps", color: "#18181C", tpl: { rowSpan:1, colSpan:1, type:"app_launcher", label:"应用", icon:"apps", color:"#18181C", app_package:"", app_activity:"" } },
+      { name: "一键切换电脑 (1×1)", desc: "橙色实底直连磁贴 · 点击切换电脑/NAS，右上角绿点标识已连", icon: "monitor", color: "#F97316", tpl: { rowSpan:1, colSpan:1, type:"pc_switch", label:"我的电脑", icon:"monitor", color:"#F97316", pc_host:"" } },
       { name: "打开终端 (1×1)", desc: "启动系统终端", icon: "terminal", color: "#6366F1", tpl: { rowSpan:1, colSpan:1, type:"action", label:"终端", icon:"terminal", color:"#6366F1", action:{kind:"launch",value:"xterm"} } },
     ];
 
@@ -2687,6 +2696,8 @@
         alFields.style.display = (t === "app_launcher") ? "block" : "none";
         if (t === "app_launcher") loadDeviceApps();
       }
+      const pcSwFields = document.getElementById("pcSwitchFields");
+      if (pcSwFields) pcSwFields.style.display = (t === "pc_switch") ? "block" : "none";
       if (t === "system_rings") renderSystemSlotPicker();
       if (t === "agent_balance") populateAgentTargetSelect();
     }
@@ -4129,6 +4140,14 @@
             ? `<img src="${deviceAppIconUrl(pkg)}" style="width:${imgSz}px;height:${imgSz}px;object-fit:contain;border-radius:8px;filter:drop-shadow(0 2px 5px rgba(0,0,0,0.4));" onerror="this.outerHTML=svgIcon('apps', ${svgSz})" alt="" />`
             : svgIcon("apps", svgSz);
           el.innerHTML = `${appIcon}<div class="tile-action-label" style="${lblStyle}">${escapeHtml(b.label || (pkg ? pkg : "应用"))}</div>`;
+        } else if (b.type === "pc_switch") {
+          el.classList.add("tile-action");
+          el.style.background = b.color || "#F97316";
+          const svgSz = pg.isBig ? 34 : 26;
+          const lblStyle = pg.isBig ? "font-size:13px;margin-top:7px;" : "";
+          const addr = (b.pc_host || "").trim();
+          const sub = (addr && b.rowSpan >= 2) ? `<div style="font-size:10px;opacity:0.8;margin-top:2px;color:#fff;max-width:92%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(addr)}</div>` : "";
+          el.innerHTML = `<div style="position:absolute;top:8px;right:8px;width:9px;height:9px;border-radius:99px;background:#22C55E;border:2px solid #fff;"></div>${svgIcon(b.icon || "monitor", svgSz)}<div class="tile-action-label" style="${lblStyle}">${escapeHtml(b.label || "未命名电脑")}</div>${sub}`;
         } else {
           el.classList.add("tile-action");
           el.style.background = b.color || "#3B82F6";
@@ -4174,6 +4193,10 @@
             fetch("/api/device/launch", { method: "POST", headers: ddHeaders({"Content-Type": "application/json"}),
               body: JSON.stringify({ package: b.app_package, activity: b.app_activity || "" }) })
               .then(r => r.json()).then(r => toast(r.message || (r.ok ? "已启动" : "启动失败")));
+            return;
+          }
+          if (b.type === "pc_switch") {
+            toast((b.pc_host || "").trim() ? `设备端点击将直连 ${b.pc_host}` : "请先填写目标电脑 IP:端口");
             return;
           }
           if (b.action?.kind === "folder") {
@@ -4496,6 +4519,9 @@
         const devSel = document.getElementById("fDeviceApp");
         devSel.dataset.pending = b.app_package ? `${b.app_package}|${b.app_activity || ""}` : "";
         if (b.type === "app_launcher") loadDeviceApps().then(() => { devSel.value = devSel.dataset.pending || ""; });
+      }
+      if (document.getElementById("fPcHost")) {
+        document.getElementById("fPcHost").value = b.pc_host || "";
       }
       chosenIcon = b.icon || "sparkles";
       chosenIconImage = b.icon_image || "";
@@ -4847,6 +4873,8 @@
         b.app_package = parts[0] || "";
         b.app_activity = parts[1] || "";
         if (b.app_package) ensureDeviceAppIcons();
+      } else if (b.type === "pc_switch") {
+        b.pc_host = (document.getElementById("fPcHost").value || "").trim();
       } else if (b.type === "weather_card") {
         const wc = document.getElementById("fWeatherCity").value.trim();
         if (wc) {

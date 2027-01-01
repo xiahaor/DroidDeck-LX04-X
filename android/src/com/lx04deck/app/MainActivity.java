@@ -134,6 +134,10 @@ public class MainActivity extends Activity {
     private final List<PomoBinding> pomoBindings = new ArrayList<>();
     private final List<RingCardBinding> ringBindings = new ArrayList<>();
     private final List<AgentBinding> agentBindings = new ArrayList<>();
+    private final List<PcSwitchBinding> pcSwitchBindings = new ArrayList<>();
+    private int pcSwitchGen = 0;
+    private boolean pcSwitchProbing = false;
+    private final Runnable pcSwitchProbeTask = this::probePcSwitchHosts;
     private int sharedAgentCycleIdx = -1;
     private TextView flipHourView = null;
     private TextView flipMinView = null;
@@ -215,6 +219,17 @@ public class MainActivity extends Activity {
         BentoWidgets.VerticalSliderView slider;
         TextView numView;
         TextView sourcePill;
+    }
+
+    private static class PcSwitchBinding {
+        FrameLayout card;
+        TextView nameView;
+        TextView addrView;
+        View statusDot;
+        String host = "";
+        int port = 18191;
+        int baseColor = 0;
+        Boolean online = null;
     }
 
     private static class OverviewBinding {
@@ -1136,6 +1151,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(localPomoTick);
         ui.removeCallbacks(offlineWeatherTask);
         ui.removeCallbacks(offlineAgentsTask);
+        ui.removeCallbacks(pcSwitchProbeTask);
         ui.removeCallbacks(exitKillTask);
         if (notifMorphAnim != null) {
             notifMorphAnim.cancel();
@@ -2102,6 +2118,9 @@ public class MainActivity extends Activity {
         pomoBindings.clear();
         ringBindings.clear();
         agentBindings.clear();
+        pcSwitchBindings.clear();
+        pcSwitchGen++;
+        ui.removeCallbacks(pcSwitchProbeTask);
         flipHourView = null;
         flipMinView = null;
         flipMetaView = null;
@@ -3298,6 +3317,7 @@ public class MainActivity extends Activity {
         if ("agent_balance".equals(type)) return buildAgentBalanceCard(b);
         if ("monitor".equals(type)) return buildSimpleMonitorCard(b);
         if ("app_launcher".equals(type)) return buildAppLauncherCard(b);
+        if ("pc_switch".equals(type)) return buildPcSwitchCard(b);
         return buildActionTile(b, bigTile);
     }
 
@@ -4063,8 +4083,11 @@ public class MainActivity extends Activity {
         head.setTextSize(11);
         head.setTypeface(Typeface.DEFAULT_BOLD);
 
+        int initialVol = shouldUseLocalVolume()
+                ? readLocalMusicVolumePercent()
+                : (latestMetrics != null ? (latestMetrics.muted ? 0 : latestMetrics.volume) : 50);
         final TextView num = new TextView(this);
-        num.setText("50%");
+        num.setText(initialVol + "%");
         num.setTextColor(Color.WHITE);
         num.setTextSize(12);
         num.setTypeface(Typeface.DEFAULT_BOLD);
@@ -4115,6 +4138,7 @@ public class MainActivity extends Activity {
                 sendVolume(value);
             }
         });
+        slider.setValueFromServer(initialVol);
 
         if (isHoriz) {
             LinearLayout topRow = new LinearLayout(this);
@@ -4643,14 +4667,20 @@ public class MainActivity extends Activity {
             volPillColor = Color.parseColor("#2AFFFFFF");
         }
         String volPillTag = volPillText + "|" + volPillColor;
+        boolean sliderDragging = BentoWidgets.VerticalSliderView.isAnyDragging();
         for (VolBinding v : volBindings) {
-            v.slider.setValueFromServer(shownVolume);
-            v.numView.setText(shownVolume + "%");
+            if (!sliderDragging) {
+                v.slider.setValueFromServer(shownVolume);
+                v.numView.setText(shownVolume + "%");
+            }
             if (v.sourcePill != null && !volPillTag.equals(v.sourcePill.getTag())) {
                 v.sourcePill.setTag(volPillTag);
                 v.sourcePill.setText(volPillText);
                 v.sourcePill.setBackground(cardBg(volPillColor, 99, true));
             }
+        }
+        if (!pcSwitchBindings.isEmpty()) {
+            updatePcSwitchVisuals();
         }
         boolean useLocal = shouldUseLocalMedia(localActiveNow);
         Bitmap localCoverBmp = null;
@@ -5979,6 +6009,203 @@ public class MainActivity extends Activity {
 
     /** Dedicated launcher widget card; with app_package set it launches that app,
      *  otherwise it opens the full app drawer. */
+    private String[] parseHostPort(String raw) {
+        String s = raw != null ? raw.trim() : "";
+        if (s.isEmpty()) return new String[]{"", "18191"};
+        if (s.startsWith("http://")) s = s.substring(7);
+        else if (s.startsWith("https://")) s = s.substring(8);
+        int slash = s.indexOf('/');
+        if (slash >= 0) s = s.substring(0, slash);
+        int colon = s.lastIndexOf(':');
+        if (colon > 0 && colon < s.length() - 1) {
+            String pStr = s.substring(colon + 1).trim();
+            try {
+                int p = Integer.parseInt(pStr);
+                if (p >= 1 && p <= 65535) {
+                    return new String[]{s.substring(0, colon).trim(), String.valueOf(p)};
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return new String[]{s.trim(), "18191"};
+    }
+
+    private void updatePcSwitchVisuals() {
+        for (PcSwitchBinding pb : pcSwitchBindings) {
+            boolean isCurrent = connected && !pb.host.isEmpty()
+                    && pb.host.equalsIgnoreCase(currentHost) && pb.port == currentPort;
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(pb.baseColor);
+            bg.setCornerRadius(dp(16));
+            if (isCurrent) {
+                bg.setStroke(dp(2), Color.WHITE);
+            } else {
+                bg.setStroke(1, Color.parseColor("#1FFFFFFF"));
+            }
+            pb.card.setBackground(bg);
+
+            GradientDrawable dotBg = new GradientDrawable();
+            dotBg.setShape(GradientDrawable.OVAL);
+            if (isCurrent) {
+                dotBg.setColor(Color.parseColor("#22C55E"));
+                dotBg.setStroke(dp(2), Color.WHITE);
+            } else if (Boolean.TRUE.equals(pb.online)) {
+                dotBg.setColor(Color.WHITE);
+                dotBg.setStroke(dp(2), Color.parseColor("#66FFFFFF"));
+            } else {
+                dotBg.setColor(Color.parseColor("#66FFFFFF"));
+                dotBg.setStroke(dp(1), Color.parseColor("#33FFFFFF"));
+            }
+            pb.statusDot.setBackground(dotBg);
+        }
+    }
+
+    private void probePcSwitchHosts() {
+        if (pcSwitchBindings.isEmpty() || isFinishing() || isDestroyed() || replacedByNewInstance) {
+            return;
+        }
+        if (pcSwitchProbing) {
+            ui.postDelayed(pcSwitchProbeTask, 4000L);
+            return;
+        }
+        final int gen = pcSwitchGen;
+        final List<String> targets = new ArrayList<>();
+        final Set<String> seen = new HashSet<>();
+        for (PcSwitchBinding pb : pcSwitchBindings) {
+            if (!pb.host.isEmpty()) {
+                String k = pb.host + ":" + pb.port;
+                if (seen.add(k)) targets.add(k);
+            }
+        }
+        if (targets.isEmpty()) {
+            ui.postDelayed(pcSwitchProbeTask, 4000L);
+            return;
+        }
+        pcSwitchProbing = true;
+        Thread t = new Thread(() -> {
+            final Map<String, Boolean> status = new HashMap<>();
+            for (String key : targets) {
+                int idx = key.lastIndexOf(':');
+                String h = idx > 0 ? key.substring(0, idx) : key;
+                int p = 18191;
+                if (idx > 0) {
+                    try { p = Integer.parseInt(key.substring(idx + 1)); } catch (Exception ignored) {}
+                }
+                boolean ok = false;
+                java.net.Socket s = null;
+                try {
+                    s = new java.net.Socket();
+                    s.connect(new java.net.InetSocketAddress(h, p), 180);
+                    ok = true;
+                } catch (Exception ignored) {
+                } finally {
+                    if (s != null) {
+                        try { s.close(); } catch (Exception ignored) {}
+                    }
+                }
+                status.put(key, ok);
+            }
+            ui.post(() -> {
+                pcSwitchProbing = false;
+                if (gen != pcSwitchGen || isFinishing() || isDestroyed() || replacedByNewInstance) return;
+                for (PcSwitchBinding pb : pcSwitchBindings) {
+                    String k = pb.host + ":" + pb.port;
+                    if (status.containsKey(k)) {
+                        pb.online = status.get(k);
+                    }
+                }
+                updatePcSwitchVisuals();
+                if (!pcSwitchBindings.isEmpty()) {
+                    ui.removeCallbacks(pcSwitchProbeTask);
+                    ui.postDelayed(pcSwitchProbeTask, 4000L);
+                }
+            });
+        }, "DDPcProbe");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private View buildPcSwitchCard(DeckModels.ButtonItem b) {
+        final String[] hp = parseHostPort(b.pcHost);
+        final String targetHost = hp[0];
+        final int targetPort = Integer.parseInt(hp[1]);
+        final int baseColor = safeColor(b.color, "#F97316");
+        final String displayName = (b.label != null && !b.label.trim().isEmpty()) ? b.label.trim() : "未命名电脑";
+
+        FrameLayout card = new FrameLayout(this);
+        card.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+        LinearLayout center = new LinearLayout(this);
+        center.setOrientation(LinearLayout.VERTICAL);
+        center.setGravity(Gravity.CENTER);
+
+        final BentoWidgets.VectorIconView icon = new BentoWidgets.VectorIconView(
+                this, (b.icon != null && !b.icon.isEmpty()) ? b.icon : "monitor", Color.WHITE);
+        int iconDp = b.rowSpan >= 2 && b.colSpan >= 2 ? 38 : 28;
+        LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(dp(iconDp), dp(iconDp));
+        iLp.bottomMargin = dp(4);
+        center.addView(icon, iLp);
+
+        TextView nameTv = new TextView(this);
+        nameTv.setText(displayName);
+        nameTv.setTextColor(Color.WHITE);
+        nameTv.setTextSize(b.colSpan >= 2 ? 13.5f : 11.5f);
+        nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(TextUtils.TruncateAt.END);
+        nameTv.setGravity(Gravity.CENTER);
+        center.addView(nameTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final TextView addrTv = new TextView(this);
+        addrTv.setText(targetHost.isEmpty() ? "未设置地址" : (targetHost + ":" + targetPort));
+        addrTv.setTextColor(Color.parseColor("#CCFFFFFF"));
+        addrTv.setTextSize(9.5f);
+        addrTv.setSingleLine(true);
+        addrTv.setEllipsize(TextUtils.TruncateAt.END);
+        addrTv.setGravity(Gravity.CENTER);
+        addrTv.setVisibility(b.rowSpan >= 2 ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        aLp.topMargin = dp(2);
+        center.addView(addrTv, aLp);
+
+        card.addView(center, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+
+        View dot = new View(this);
+        FrameLayout.LayoutParams dLp = new FrameLayout.LayoutParams(dp(11), dp(11), Gravity.TOP | Gravity.END);
+        card.addView(dot, dLp);
+
+        PcSwitchBinding pb = new PcSwitchBinding();
+        pb.card = card;
+        pb.nameView = nameTv;
+        pb.addrView = addrTv;
+        pb.statusDot = dot;
+        pb.host = targetHost;
+        pb.port = targetPort;
+        pb.baseColor = baseColor;
+        pcSwitchBindings.add(pb);
+        updatePcSwitchVisuals();
+
+        attachSpringTap(card, () -> {
+            if (targetHost.isEmpty()) {
+                showFeedback("请先在控制台填写目标电脑 IP:端口");
+                return;
+            }
+            if (connected && targetHost.equalsIgnoreCase(currentHost) && targetPort == currentPort) {
+                showFeedback("已连接到 " + displayName);
+                return;
+            }
+            showFeedback("正在切换到 " + displayName + " ...");
+            saveAndConnect(targetHost, targetPort, tokenForHost(targetHost, targetPort));
+        });
+
+        ui.removeCallbacks(pcSwitchProbeTask);
+        ui.postDelayed(pcSwitchProbeTask, 200L);
+        return card;
+    }
+
     private View buildAppLauncherCard(DeckModels.ButtonItem b) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
